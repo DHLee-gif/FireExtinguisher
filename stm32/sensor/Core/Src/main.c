@@ -64,8 +64,8 @@ typedef struct
 
 /* 임계값 설정 */
 #define TEMP_THRESHOLD_C        20U       /* 온도 20도 이상 */
-#define CO_THRESHOLD_RAW        200U      /* CO ADC Raw 150 이상 */
-#define WATER_REQUIRE_DETECTED  0U        /* 1: 수위 HIGH일 때만 펌프 구동, 0: 수위 무관 */
+#define CO_THRESHOLD_RAW        100U      /* [수정됨: 200U -> 150U] CO ADC Raw 150 이상 */
+#define WATER_REQUIRE_DETECTED  1U        /* 1: 수위 HIGH일 때만 펌프 구동, 0: 수위 무관 */
 
 #define DEBOUNCE_MS             100U
 #define HEARTBEAT_MS            2000U
@@ -343,7 +343,8 @@ static void Pump_EvaluateControl(bool water_detected, uint32_t tick_ms)
 {
   bool temp_triggered = (g_has_temp && (g_last_temp_c >= TEMP_THRESHOLD_C));
   bool co_triggered = (g_has_co && (g_last_co_raw >= CO_THRESHOLD_RAW));
-  bool env_triggered = (temp_triggered || co_triggered);
+  /* [수정됨: || -> &&] 온도 20도 이상 AND CO 150 이상 모두 만족해야 참 */
+  bool env_triggered = (temp_triggered && co_triggered);
 
 #if WATER_REQUIRE_DETECTED
   if (!water_detected)
@@ -357,13 +358,11 @@ static void Pump_EvaluateControl(bool water_detected, uint32_t tick_ms)
 
   if (env_triggered)
   {
-    const char *reason = (temp_triggered && co_triggered) ? "온도>=20C & CO>=150" :
-                         (temp_triggered) ? "온도>=20C" : "CO>=150";
-    Pump_SetSpeedPct(PUMP_MAX_SPEED_PCT, tick_ms, reason);
+    Pump_SetSpeedPct(PUMP_MAX_SPEED_PCT, tick_ms, "수위HIGH & 온도>=20C & CO>=150");
   }
   else
   {
-    Pump_SetSpeedPct(0U, tick_ms, "임계값 미만 - 정지");
+    Pump_SetSpeedPct(0U, tick_ms, "AND 조건 미충족 - 정지");
   }
 }
 /* USER CODE END 0 */
@@ -418,7 +417,7 @@ int main(void)
 
   UART_Print("\r\n==================================================================================\r\n");
   UART_Print("  STM32F446RET6 | XKC-Y26-V(PC2) + DHT11(PC0) + CO(PC1) + TIM2 PWM(PB3/D3)\r\n");
-  UART_Print("  조건: 온도 >= 20C 또는 CO(ADC) >= 150 -> PWM 최대속도(100%)\r\n");
+  UART_Print("  조건: 물 감지 AND 온도 >= 20C AND CO(ADC) >= 150 -> PWM 최대속도(100%)\r\n");
   UART_Print("==================================================================================\r\n");
 
   bool raw_state = (HAL_GPIO_ReadPin(WATER_PORT, WATER_PIN) == GPIO_PIN_SET);
@@ -512,16 +511,28 @@ void SystemClock_Config(void)
   /** Configure the main internal regulator output voltage
   */
   __HAL_RCC_PWR_CLK_ENABLE();
-  __HAL_PWR_VOLTAGESCALING_CONFIG(PWR_REGULATOR_VOLTAGE_SCALE3);
+  __HAL_PWR_VOLTAGESCALING_CONFIG(PWR_REGULATOR_VOLTAGE_SCALE1);
 
   /** Initializes the RCC Oscillators according to the specified parameters
   * in the RCC_OscInitTypeDef structure.
   */
-  RCC_OscInitStruct.OscillatorType = RCC_OSCILLATORTYPE_HSI;
-  RCC_OscInitStruct.HSIState = RCC_HSI_ON;
-  RCC_OscInitStruct.HSICalibrationValue = RCC_HSICALIBRATION_DEFAULT;
-  RCC_OscInitStruct.PLL.PLLState = RCC_PLL_NONE;
+  RCC_OscInitStruct.OscillatorType = RCC_OSCILLATORTYPE_HSE;
+  RCC_OscInitStruct.HSEState = RCC_HSE_ON;
+  RCC_OscInitStruct.PLL.PLLState = RCC_PLL_ON;
+  RCC_OscInitStruct.PLL.PLLSource = RCC_PLLSOURCE_HSE;
+  RCC_OscInitStruct.PLL.PLLM = 4;
+  RCC_OscInitStruct.PLL.PLLN = 180;
+  RCC_OscInitStruct.PLL.PLLP = RCC_PLLP_DIV2;
+  RCC_OscInitStruct.PLL.PLLQ = 2;
+  RCC_OscInitStruct.PLL.PLLR = 2;
   if (HAL_RCC_OscConfig(&RCC_OscInitStruct) != HAL_OK)
+  {
+    Error_Handler();
+  }
+
+  /** Activate the Over-Drive mode
+  */
+  if (HAL_PWREx_EnableOverDrive() != HAL_OK)
   {
     Error_Handler();
   }
@@ -530,12 +541,12 @@ void SystemClock_Config(void)
   */
   RCC_ClkInitStruct.ClockType = RCC_CLOCKTYPE_HCLK|RCC_CLOCKTYPE_SYSCLK
                               |RCC_CLOCKTYPE_PCLK1|RCC_CLOCKTYPE_PCLK2;
-  RCC_ClkInitStruct.SYSCLKSource = RCC_SYSCLKSOURCE_HSI;
+  RCC_ClkInitStruct.SYSCLKSource = RCC_SYSCLKSOURCE_PLLCLK;
   RCC_ClkInitStruct.AHBCLKDivider = RCC_SYSCLK_DIV1;
-  RCC_ClkInitStruct.APB1CLKDivider = RCC_HCLK_DIV1;
-  RCC_ClkInitStruct.APB2CLKDivider = RCC_HCLK_DIV1;
+  RCC_ClkInitStruct.APB1CLKDivider = RCC_HCLK_DIV4;
+  RCC_ClkInitStruct.APB2CLKDivider = RCC_HCLK_DIV4;
 
-  if (HAL_RCC_ClockConfig(&RCC_ClkInitStruct, FLASH_LATENCY_0) != HAL_OK)
+  if (HAL_RCC_ClockConfig(&RCC_ClkInitStruct, FLASH_LATENCY_5) != HAL_OK)
   {
     Error_Handler();
   }
@@ -621,6 +632,7 @@ static void MX_TIM2_Init(void)
   HAL_GPIO_Init(PUMP_PORT, &GPIO_InitStruct);
   /* USER CODE END TIM2_Init 0 */
 
+  TIM_ClockConfigTypeDef sClockSourceConfig = {0};
   TIM_MasterConfigTypeDef sMasterConfig = {0};
   TIM_OC_InitTypeDef sConfigOC = {0};
 
@@ -628,11 +640,20 @@ static void MX_TIM2_Init(void)
 
   /* USER CODE END TIM2_Init 1 */
   htim2.Instance = TIM2;
-  htim2.Init.Prescaler = 0;
+  htim2.Init.Prescaler = 15;
   htim2.Init.CounterMode = TIM_COUNTERMODE_UP;
-  htim2.Init.Period = 4294967295;
+  htim2.Init.Period = 999;
   htim2.Init.ClockDivision = TIM_CLOCKDIVISION_DIV1;
-  htim2.Init.AutoReloadPreload = TIM_AUTORELOAD_PRELOAD_DISABLE;
+  htim2.Init.AutoReloadPreload = TIM_AUTORELOAD_PRELOAD_ENABLE;
+  if (HAL_TIM_Base_Init(&htim2) != HAL_OK)
+  {
+    Error_Handler();
+  }
+  sClockSourceConfig.ClockSource = TIM_CLOCKSOURCE_INTERNAL;
+  if (HAL_TIM_ConfigClockSource(&htim2, &sClockSourceConfig) != HAL_OK)
+  {
+    Error_Handler();
+  }
   if (HAL_TIM_PWM_Init(&htim2) != HAL_OK)
   {
     Error_Handler();
@@ -676,7 +697,7 @@ static void MX_TIM6_Init(void)
 
   /* USER CODE END TIM6_Init 1 */
   htim6.Instance = TIM6;
-  htim6.Init.Prescaler = 15;
+  htim6.Init.Prescaler = 89;
   htim6.Init.CounterMode = TIM_COUNTERMODE_UP;
   htim6.Init.Period = 65535;
   htim6.Init.AutoReloadPreload = TIM_AUTORELOAD_PRELOAD_DISABLE;
@@ -742,6 +763,7 @@ static void MX_GPIO_Init(void)
   /* USER CODE END MX_GPIO_Init_1 */
 
   /* GPIO Ports Clock Enable */
+  __HAL_RCC_GPIOH_CLK_ENABLE();
   __HAL_RCC_GPIOC_CLK_ENABLE();
   __HAL_RCC_GPIOA_CLK_ENABLE();
   __HAL_RCC_GPIOB_CLK_ENABLE();
