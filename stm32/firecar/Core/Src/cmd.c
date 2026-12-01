@@ -9,6 +9,8 @@
 #include "imu.h"
 #include "nav.h"
 #include "pi_link.h"
+#include "pump.h"
+#include "env.h"
 #include "speed_ctrl.h"
 #include "usart.h"
 
@@ -64,6 +66,7 @@ void cmd_print_help(void)
   printf("  T n : turn n deg in place (+ left, - right, e.g. T 90, T -90)\r\n");
   printf("  D n : drive n cm straight (+ forward, - backward, e.g. D 50, D -30)\r\n");
   printf("  P   : show latest Raspberry Pi packets (line / lidar / fire)\r\n");
+  printf("  W n : water pump n seconds (1~%d), W 0 = stop. Refused if no water\r\n", PUMP_MAX_MS / 1000);
   printf("  ATMODE : HC-05 AT setting mode (PC terminal only)\r\n> ");
 }
 
@@ -74,6 +77,8 @@ static void print_status(void)
   imu_print_status();
   nav_print_status();
   pi_link_print_status();
+  pump_print_status();
+  env_print_status();
 }
 
 /* 대소문자 무시하고 두 문자열이 같은지 */
@@ -107,7 +112,8 @@ static void process_command(char *line)
   char cmd = (char)toupper((unsigned char)line[0]);
 
   /* 회전 중에 다른 명령(상태 조회 ? 제외)이 오면 회전 취소 → 그 명령이 우선 */
-  if (cmd != '?' && cmd != 'P') nav_cancel();
+  /* 펌프(W)는 회전·이동과 같이 쓸 수 있으므로 취소하지 않음 */
+  if (cmd != '?' && cmd != 'P' && cmd != 'W') nav_cancel();
 
   /* T: 각도는 음수(오른쪽)도 있고 범위도 속도와 달라서 따로 처리 */
   if (cmd == 'T') {
@@ -123,6 +129,19 @@ static void process_command(char *line)
     return;
   }
 
+
+  /* W: 펌프 n초 (0이면 끄기) */
+  if (cmd == 'W') {
+    char *p = line + 1;
+    while (*p == ' ') p++;
+    if (!isdigit((unsigned char)*p)) { printf("ERR W needs seconds (e.g. W 3, W 0)\r\n"); return; }
+    int sec = atoi(p);
+    if (sec == 0) { pump_stop(); printf("OK W 0\r\n"); return; }
+    if (sec > PUMP_MAX_MS / 1000) { printf("ERR W max %d s\r\n", PUMP_MAX_MS / 1000); return; }
+    if (pump_spray((uint32_t)sec * 1000U) != 0) { printf("ERR W: no water (EMPTY) - pump not started\r\n"); return; }
+    printf("OK W %d\r\n", sec);
+    return;
+  }
   /* D: 거리(cm), 음수는 후진 */
   if (cmd == 'D') {
     char *p = line + 1;
@@ -152,7 +171,7 @@ static void process_command(char *line)
     case 'B': set_speed(-v, -v); printf("OK B %d\r\n", v); break;
     case 'L': set_speed(-v,  v); printf("OK L %d\r\n", v); break;   /* 왼쪽 뒤로, 오른쪽 앞으로 */
     case 'R': set_speed( v, -v); printf("OK R %d\r\n", v); break;   /* 왼쪽 앞으로, 오른쪽 뒤로 */
-    case 'S': set_speed( 0,  0); printf("OK S\r\n");        break;
+    case 'S': set_speed( 0,  0); pump_stop(); printf("OK S\r\n"); break;   /* S = 모터와 펌프 모두 정지 */
     case '?': print_status();                                  break;
     case 'P': pi_link_print_packets();                         break;
     case 'H': cmd_print_help();                                    return;

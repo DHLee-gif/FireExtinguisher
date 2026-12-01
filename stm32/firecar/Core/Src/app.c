@@ -9,6 +9,8 @@
 #include "imu.h"
 #include "motor.h"
 #include "nav.h"
+#include "pump.h"
+#include "env.h"
 #include "speed_ctrl.h"
 #include "tim.h"
 #include "usart.h"
@@ -27,6 +29,8 @@ void app_init(void)
   /* 3) 정지 상태로 시작한 뒤 TB6612 깨우기 (STBY = HIGH) */
   motor_stop();
   motor_enable();
+  pump_init();      /* 펌프 끈 상태로 시작, 수위 첫 값 읽기 */
+  env_init();       /* 온습도·CO 센서 준비 (TIM7 1us 시계) */
 
   printf("\r\n=== firecar command mode ===\r\n");
   printf("Hands off: calibrating in %d s...\r\n", BOOT_WAIT_MS / 1000);
@@ -53,12 +57,16 @@ void app_init(void)
 /* 메인 루프 한 바퀴 (속도 PI 제어는 TIM6 인터럽트에서 따로 돌고 있음) */
 void app_loop(void)
 {
+  pump_update();            /* 수위 확인 + 정해진 시간 지나면 펌프 끄기 (AT 모드에서도 항상) */
+
   /* 받은 글자가 있으면 명령으로 처리 (PID는 TIM6 인터럽트에서 따로 돌고 있음) */
   if (cmd_in_at_mode()) {
     cmd_at_poll();           /* HC-05 설정 중: PC ↔ HC-05 중계만 */
   } else {
     cmd_poll();              /* 평소: 명령 처리 */
-    imu_update(speed_is_stopped() && !nav_busy());   /* 자이로 읽어서 각도 누적 (바퀴가 완전히 멈췄는지 알려줌) */
+    uint8_t still = speed_is_stopped() && !nav_busy();   /* 바퀴가 완전히 멈춰 있는지 */
+    imu_update(still);       /* 자이로 읽어서 각도 누적 */
+    env_update(still);       /* CO 2초마다, 온습도는 멈춰 있을 때만 2초마다 */
     nav_update();            /* T 회전, D 이동, 위치 (x, y), G 귀소 갱신 */
     cmd_check_timeout();
   }

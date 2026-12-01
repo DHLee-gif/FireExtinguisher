@@ -57,6 +57,10 @@ void Error_Handler(void);
 /* USER CODE END EFP */
 
 /* Private defines -----------------------------------------------------------*/
+#define DHT11_Pin GPIO_PIN_0
+#define DHT11_GPIO_Port GPIOC
+#define WATER_Pin GPIO_PIN_2
+#define WATER_GPIO_Port GPIOC
 #define ENC_L_A_Pin GPIO_PIN_0
 #define ENC_L_A_GPIO_Port GPIOA
 #define ENC_L_B_Pin GPIO_PIN_1
@@ -77,6 +81,8 @@ void Error_Handler(void);
 #define PWMB_GPIO_Port GPIOA
 #define BIN2_Pin GPIO_PIN_10
 #define BIN2_GPIO_Port GPIOA
+#define PUMP_Pin GPIO_PIN_3
+#define PUMP_GPIO_Port GPIOB
 #define AIN2_Pin GPIO_PIN_4
 #define AIN2_GPIO_Port GPIOB
 #define AIN1_Pin GPIO_PIN_5
