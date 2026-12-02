@@ -11,6 +11,9 @@
 void    nav_turn(int angle);     /* T: 제자리에서 angle도 (+ 왼쪽, - 오른쪽) */
 void    nav_drive(int cm);       /* D: cm만큼 직진 (- 후진) */
 void    nav_go_home(void);       /* G: 집(출발점)으로 */
+void    nav_go_to(float x, float y);   /* (x, y) 지점으로 (집 기준 좌표 [cm]) — 불 난 자리로 돌아갈 때 */
+void    nav_get_pos(float *x, float *y);   /* 지금 위치 (집 기준 [cm]) */
+float   nav_goal_dist(void);     /* 마지막 G/이동 목표까지 남은 거리 [cm] */
 void    nav_set_home(void);      /* O/Z: 지금 자리를 집으로 (위치 0, 방향 0) */
 void    nav_cancel(void);        /* 회전·이동·귀소 모두 그만 */
 uint8_t nav_busy(void);          /* 회전·이동·귀소 중 하나라도 진행 중인지 */

@@ -58,8 +58,11 @@ static int32_t odom_enc_prev = 0;    /* 지난번에 읽은 좌우 엔코더 평
 static uint8_t turn_result = 0;
 static uint8_t drive_result = 0;
 
-/* G 명령(귀소) 상태: 0 꺼짐, 1 집 방향으로 회전 중, 2 집으로 직진 중 */
+/* G 명령(귀소) 상태: 0 꺼짐, 1 목표 방향으로 회전 중, 2 목표로 직진 중, 3 마지막 방향 맞추기
+ * 목표 = 집(0,0)이 기본. nav_go_to()로 다른 지점(불 난 자리)도 같은 방법으로 감 */
 static uint8_t homing = 0;
+static float   goal_x = 0.0f, goal_y = 0.0f;   /* 가려는 지점 [cm] */
+static uint8_t goal_is_home = 1;               /* 1이면 도착 후 출발 방향(0°)으로 돌아섬 */
 static uint8_t home_tries = 0;
 static const char *home_result = "DONE";   /* 마지막 정렬 회전 뒤에 보낼 결과 문구 */
 
@@ -233,8 +236,8 @@ static void home_finish(const char *result)
   set_speed(0, 0);
   UART_HandleTypeDef *prev_out = console_get();
   console_set(console_reply_uart());
-  printf("%s G pos x=%d y=%d cm (home dist %d cm) yaw=%d deg\r\n", result,
-         (int)pos_x, (int)pos_y, (int)sqrtf(pos_x * pos_x + pos_y * pos_y), (int)imu_get_yaw());
+  printf("%s G pos x=%d y=%d cm (goal x=%d y=%d, dist %d cm) yaw=%d deg\r\n", result,
+         (int)pos_x, (int)pos_y, (int)goal_x, (int)goal_y, (int)nav_goal_dist(), (int)imu_get_yaw());
   console_set(prev_out);
 }
 
@@ -265,13 +268,17 @@ static void home_face_start(const char *result)
  * 직진이 끝나면 다시 이 함수를 불러서 남은 오차를 한 번 더 조준 (최대 HOME_MAX_TRIES번) */
 static void home_leg(void)
 {
-  float dist = sqrtf(pos_x * pos_x + pos_y * pos_y);
-  if (dist < HOME_TOL_CM)          { home_face_start("DONE");               return; }
-  if (home_tries >= HOME_MAX_TRIES) { home_face_start("DONE (best effort)"); return; }
+  float dist = nav_goal_dist();
+  if (dist < HOME_TOL_CM || home_tries >= HOME_MAX_TRIES) {
+    const char *r = (dist < HOME_TOL_CM) ? "DONE" : "DONE (best effort)";
+    if (goal_is_home) home_face_start(r);   /* 집이면 출발 방향으로 돌아서기 */
+    else              home_finish(r);       /* 다른 지점이면 그대로 끝 (도착 뒤 둘러보기는 mission이 함) */
+    return;
+  }
   if (!imu_is_ok())                     { home_finish("ERR IMU not ready");  return; }
   home_tries++;
 
-  float target = atan2f(-pos_y, -pos_x) * RAD2DEG;
+  float target = atan2f(goal_y - pos_y, goal_x - pos_x) * RAD2DEG;   /* 지금 위치에서 목표를 가리키는 방향 */
   float angle  = target - imu_get_yaw();
   while (angle >  180.0f) angle -= 360.0f;
   while (angle < -180.0f) angle += 360.0f;
@@ -295,7 +302,7 @@ static void homing_update(void)
 
   if (homing == 1 && !turning) {
     if (turn_result == 2) { home_finish("ERR (turn failed)"); return; }
-    float dist = sqrtf(pos_x * pos_x + pos_y * pos_y);   /* 회전 중 위치는 거의 안 변하지만 다시 계산 */
+    float dist = nav_goal_dist();                        /* 회전 중 위치는 거의 안 변하지만 다시 계산 */
     int cm = (int)(dist + 0.5f);
     if (cm > DRIVE_MAX_CM) cm = DRIVE_MAX_CM;
     console_set(console_reply_uart());
@@ -317,7 +324,14 @@ static void homing_update(void)
 void nav_turn(int angle) { turn_start(angle); }
 void nav_drive(int cm)   { drive_start_cmd(cm); }
 void nav_set_home(void)  { odom_reset(); }
-void nav_go_home(void)   { home_tries = 0; home_leg(); }
+void nav_go_home(void)   { goal_x = 0.0f; goal_y = 0.0f; goal_is_home = 1; home_tries = 0; home_leg(); }
+void nav_go_to(float x, float y) { goal_x = x; goal_y = y; goal_is_home = 0; home_tries = 0; home_leg(); }
+void nav_get_pos(float *x, float *y) { *x = pos_x; *y = pos_y; }
+float nav_goal_dist(void)
+{
+  float dx = goal_x - pos_x, dy = goal_y - pos_y;
+  return sqrtf(dx * dx + dy * dy);
+}
 void nav_cancel(void)    { turning = 0; driving = 0; homing = 0; }
 uint8_t nav_busy(void)   { return turning || driving || homing; }
 

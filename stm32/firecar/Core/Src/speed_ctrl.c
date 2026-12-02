@@ -76,6 +76,12 @@ uint8_t speed_has_target(void)
   return target_l != 0 || target_r != 0;
 }
 
+/* 전진 중인지: 두 바퀴 목표가 모두 + (제자리 회전은 좌우가 반대라 해당 안 됨) */
+uint8_t speed_moving_forward(void)
+{
+  return target_l > 0 && target_r > 0;
+}
+
 /* 현재 상태 한 줄 출력 (? 명령) */
 void speed_print_status(void)
 {

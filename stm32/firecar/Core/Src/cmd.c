@@ -11,6 +11,7 @@
 #include "pi_link.h"
 #include "pump.h"
 #include "env.h"
+#include "mission.h"
 #include "speed_ctrl.h"
 #include "usart.h"
 
@@ -67,6 +68,7 @@ void cmd_print_help(void)
   printf("  D n : drive n cm straight (+ forward, - backward, e.g. D 50, D -30)\r\n");
   printf("  P   : show latest Raspberry Pi packets (line / lidar / fire)\r\n");
   printf("  W n : water pump n seconds (1~%d), W 0 = stop. Refused if no water\r\n", PUMP_MAX_MS / 1000);
+  printf("  M   : autonomous firefighting ON/OFF (M 1 / M 0). Start point = home (water base)\r\n");
   printf("  ATMODE : HC-05 AT setting mode (PC terminal only)\r\n> ");
 }
 
@@ -79,6 +81,7 @@ static void print_status(void)
   pi_link_print_status();
   pump_print_status();
   env_print_status();
+  mission_print_status();
 }
 
 /* 대소문자 무시하고 두 문자열이 같은지 */
@@ -110,6 +113,20 @@ static void process_command(char *line)
   console_set_reply(console_get());
 
   char cmd = (char)toupper((unsigned char)line[0]);
+
+  /* 자율주행 중에 사람이 움직이는 명령(F, S, T, G ...)을 보내면 자율주행 끄기 → 사람 명령이 우선 */
+  if (cmd != '?' && cmd != 'P' && cmd != 'W' && cmd != 'M' && cmd != 'H') mission_stop("manual command");
+
+  /* M: 자율 화재 진압 켜기/끄기 (숫자 없으면 켜져 있으면 끄고, 꺼져 있으면 켬) */
+  if (cmd == 'M') {
+    char *p = line + 1;
+    while (*p == ' ') p++;
+    int on = (*p == '\0') ? !mission_active() : (atoi(p) != 0);
+    if (on) mission_start();
+    else if (mission_active()) mission_stop("M 0");
+    else printf("OK M 0 (mission is off)\r\n");
+    return;
+  }
 
   /* 회전 중에 다른 명령(상태 조회 ? 제외)이 오면 회전 취소 → 그 명령이 우선 */
   /* 펌프(W)는 회전·이동과 같이 쓸 수 있으므로 취소하지 않음 */

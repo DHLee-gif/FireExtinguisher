@@ -282,6 +282,52 @@ void pi_link_print_packets(void)
   }
 }
 
+/* ---------------- 자율주행(mission.c)이 쓰는 값 ---------------- */
+
+#define PI_FRESH_MS        300           /* LiDAR 값이 이보다 오래되면 "모름" */
+#define FIRE_FRESH_MS      1000          /* 불 결과가 이보다 오래되면 "모름" */
+#define ZONE_MAX_AGE_MS    1000          /* 구역별 측정이 이보다 오래되면 "모름" */
+#define ZONE_OPEN_MM       4000          /* 반사 없음(TOO_FAR, NO_RETURN) = 이만큼 뚫려 있다고 봄 */
+
+/* 앞쪽 거리: 주행 요약 패킷의 front (차 폭만 한 통로 안에서 가장 가까운 것) */
+int pi_front_mm(void)
+{
+  if (pi_sum.rx_tick == 0 || HAL_GetTick() - pi_sum.rx_tick > PI_FRESH_MS) return PI_DIST_UNKNOWN;
+  if (pi_sum.front == CLEAR_U16) return PI_DIST_OPEN;
+  if (pi_sum.front == NO_U16)    return PI_DIST_UNKNOWN;
+  return pi_sum.front;
+}
+
+/* 구역 i의 거리: 0 VALID → 측정값, 1 TOO_CLOSE → 측정값(아주 가까움),
+ * 2 TOO_FAR / 3 NO_RETURN → 뚫려 있음, 그 밖(센서 오류·데이터 없음) → 모름 */
+int pi_zone_mm(int i)
+{
+  if (i < 0 || i > 7) return PI_DIST_UNKNOWN;
+  if (pi_lidar.rx_tick == 0 || HAL_GetTick() - pi_lidar.rx_tick > PI_FRESH_MS * 2) return PI_DIST_UNKNOWN;
+  if (pi_lidar.z_age[i] != NO_U16 && pi_lidar.z_age[i] > ZONE_MAX_AGE_MS) return PI_DIST_UNKNOWN;
+  switch (pi_lidar.z_status[i]) {
+    case 0:
+    case 1:  return pi_lidar.z_dist[i];
+    case 2:
+    case 3:  return ZONE_OPEN_MM;
+    default: return PI_DIST_UNKNOWN;
+  }
+}
+
+/* 최신 불 결과. age(사진 찍고 보내기까지 걸린 시간)를 빼서 "사진이 찍힌 시각"을 추정
+ * → 회전이 끝난 뒤에 찍힌 사진인지 구분할 수 있음 (회전 중 사진으로 판단하면 엉뚱한 방향) */
+uint8_t pi_fire_read(pi_fire_view_t *v)
+{
+  if (pi_fire.rx_tick == 0 || HAL_GetTick() - pi_fire.rx_tick > FIRE_FRESH_MS) return 0;
+  v->status = pi_fire.status;
+  v->x      = pi_fire.x;
+  v->size   = pi_fire.size;
+  v->seq    = pi_fire.seq;
+  uint32_t age = (pi_fire.age == NO_U16) ? 0 : pi_fire.age;
+  v->frame_tick = pi_fire.rx_tick - age;
+  return 1;
+}
+
 /* 수신 상태 한 줄 출력 (? 명령) */
 void pi_link_print_status(void)
 {

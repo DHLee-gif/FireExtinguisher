@@ -11,6 +11,7 @@
 #include "nav.h"
 #include "pump.h"
 #include "env.h"
+#include "mission.h"
 #include "speed_ctrl.h"
 #include "tim.h"
 #include "usart.h"
@@ -68,6 +69,8 @@ void app_loop(void)
     imu_update(still);       /* 자이로 읽어서 각도 누적 */
     env_update(still);       /* CO 2초마다, 온습도는 멈춰 있을 때만 2초마다 */
     nav_update();            /* T 회전, D 이동, 위치 (x, y), G 귀소 갱신 */
+    mission_update();        /* M 자율 화재 진압: 단계별 판단 → nav에 회전·이동을 시킴 */
+    mission_guard_update();  /* 전진 중 앞이 20cm보다 가까우면 정지 (수동 명령도) */
     cmd_check_timeout();
   }
 }

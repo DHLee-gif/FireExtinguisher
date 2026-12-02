@@ -1,5 +1,7 @@
-/* imu.c: ④ 자이로 (MPU6500, I2C1)
- * main.c에 있던 코드를 기능별로 나눈 파일 (동작은 그대로) */
+/* imu.c: ④ 자이로 (I2C1) — 칩 2종 지원, 아래 IMU_CHIP 스위치로 선택
+ *   LSM6DS3TR-C : NUCODE NU-IMU-LSM6DS3TR 모듈 (ST 정품 칩, 지금 사용)
+ *   MPU6050/6500: GY-521 계열 모듈 (예전에 쓰던 것)
+ * 칩마다 다른 건 "주소·레지스터 번호·값 크기"뿐이고, 영점 잡기·각도 누적·I2C 복구는 공통 */
 
 #include <stdio.h>
 #include <stdlib.h>   /* abs */
@@ -8,13 +10,39 @@
 
 /* ---- I2C 센서 (I2C1: D15=SCL/PB8, D14=SDA/PB9) ----
  * HAL 함수에는 7비트 주소를 왼쪽으로 1칸 민 값(<<1)을 넘겨야 함 */
-#define MPU_ADDR           (0x68 << 1)   /* MPU6050 (AD0 핀 비움 = 0x68) */
-#define MPU_WHO_AM_I       0x75          /* 칩 확인용, 정품은 0x68을 돌려줌 */
+
+/* ======== 칩 선택 스위치 ======== */
+#define IMU_CHIP_MPU6500   1
+#define IMU_CHIP_LSM6DS3   2
+#define IMU_CHIP           IMU_CHIP_LSM6DS3   /* 예전 GY-521 모듈로 돌아가려면 IMU_CHIP_MPU6500 */
+
+/* 회전 방향 부호: T 90(왼쪽 90°)을 줬는데 차가 오른쪽으로 돌거나 멈추지 않으면 -1로 바꿈
+ * (칩을 뒤집어 달면 Z축 방향이 반대가 됨) */
+#define IMU_Z_SIGN         (+1)
+
+#if IMU_CHIP == IMU_CHIP_LSM6DS3
+/* LSM6DS3TR-C: SDO(SA0) 핀에 따라 주소가 0x6A 또는 0x6B → 시작할 때 둘 다 물어봐서 대답한 쪽 사용 */
+#define IMU_ADDR_A         (0x6A << 1)
+#define IMU_ADDR_B         (0x6B << 1)
+#define IMU_WHO_AM_I       0x0F          /* 칩 확인용, LSM6DS3TR-C는 0x6A를 돌려줌 */
+#define IMU_WHO_EXPECT     0x6A
+#define LSM_CTRL2_G        0x11          /* 자이로: 측정 속도(ODR) + 측정 범위를 한 번에 설정 */
+#define LSM_CTRL3_C        0x12          /* 공통 설정: 리셋, 여러 바이트 연속 읽기, 값 묶어 갱신(BDU) */
+#define LSM_OUTZ_L_G       0x26          /* 자이로 Z축 값 (하위 바이트, 다음 주소가 상위) */
+#define GYRO_LSB_PER_DPS   57.14f        /* ±500°/s 범위일 때 1°/s = 1 / 0.0175 = 57.14 (데이터시트 17.5 mdps/LSB) */
+#define IMU_NAME           "LSM6DS3TR-C"
+#else
+#define IMU_ADDR_A         (0x68 << 1)   /* MPU6050 (AD0 핀 비움 = 0x68) */
+#define IMU_ADDR_B         (0x69 << 1)   /* AD0 핀을 3.3V에 연결한 경우 */
+#define IMU_WHO_AM_I       0x75          /* 칩 확인용, 정품 MPU6050은 0x68 (호환칩 MPU6500은 0x70) */
+#define IMU_WHO_EXPECT     0x68
 #define MPU_PWR_MGMT_1     0x6B          /* 전원 켜면 잠든 상태 → 여기에 써서 깨움 */
 #define MPU_CONFIG         0x1A          /* 디지털 저역통과필터(떨림 줄이기) */
 #define MPU_GYRO_CONFIG    0x1B          /* 자이로 측정 범위 */
 #define MPU_GYRO_ZOUT_H    0x47          /* 자이로 Z축 값 (상위 바이트, 다음 주소가 하위) */
 #define GYRO_LSB_PER_DPS   65.5f         /* ±500°/s 범위일 때 1°/s = 65.5 */
+#define IMU_NAME           "MPU6050/6500"
+#endif
 #define IMU_PERIOD_MS      5             /* 자이로 읽는 주기 */
 #define GYRO_CAL_SAMPLES   200           /* 시작할 때 영점 잡기용 샘플 수 (5ms × 200 = 1초) */
 #define IMU_RECOVER_MS     200           /* I2C 복구 시도 간격 */
@@ -32,11 +60,12 @@
 #define GYRO_BIAS_ALPHA_LONG 0.01f       /* 5ms마다 1%씩 → 약 0.5초에 따라감 */
 
 /* 시작할 때 영점 잡기 검사: 1초 동안 값의 (최대-최소)가 이보다 크면 "움직였다"고 보고 다시 잡음 */
-#define GYRO_CAL_MAX_SPREAD 100          /* 약 1.5°/s */
+#define GYRO_CAL_MAX_SPREAD ((int)(1.5f * GYRO_LSB_PER_DPS))   /* 1.5°/s를 칩의 값 크기로 환산 */
 #define GYRO_CAL_RETRY      5
 
-/* IMU(MPU6050) 상태 */
-static uint8_t  imu_ok = 0;          /* 1: MPU6050 초기화 성공 */
+/* IMU 상태 */
+static uint16_t imu_addr = IMU_ADDR_A; /* 실제로 대답한 주소 (<<1 된 값) */
+static uint8_t  imu_ok = 0;          /* 1: 자이로 초기화 성공 */
 static float    gyro_bias_z = 0.0f;  /* 가만히 있을 때의 자이로 Z 값 (영점) */
 static float    gyro_rate_z = 0.0f;  /* 현재 회전 속도 [°/s], 위에서 봤을 때 반시계(왼쪽)가 + */
 static float    yaw_deg = 0.0f;      /* 누적 회전 각도 [°] */
@@ -48,7 +77,7 @@ static uint32_t imu_recover_count = 0; /* I2C 버스 복구를 한 횟수 */
 static uint32_t imu_recover_tick = 0;  /* 마지막 복구 시도 시각 */
 
 /* I2C 주소 1~127에 하나씩 "있어요?" 하고 물어봐서 대답한 주소를 출력
- * 0x68 = MPU6050, 0x0D = QMC5883L 나침반, 0x1E = HMC5883L 나침반 */
+ * 0x6A/0x6B = LSM6DS3TR-C, 0x68 = MPU6050/6500, 0x2C·0x0D·0x1E = 나침반 */
 void i2c_scan(void)
 {
   int found = 0;
@@ -62,29 +91,44 @@ void i2c_scan(void)
   printf(found ? "\r\n" : " none (check wiring)\r\n");
 }
 
-/* MPU6050 레지스터 1개 쓰기 */
-static HAL_StatusTypeDef mpu_write(uint8_t reg, uint8_t val)
+/* 레지스터 1개 쓰기 */
+static HAL_StatusTypeDef imu_write(uint8_t reg, uint8_t val)
 {
-  return HAL_I2C_Mem_Write(&hi2c1, MPU_ADDR, reg, I2C_MEMADD_SIZE_8BIT, &val, 1, 10);
+  return HAL_I2C_Mem_Write(&hi2c1, imu_addr, reg, I2C_MEMADD_SIZE_8BIT, &val, 1, 10);
 }
 
 /* 자이로 Z축 원시값 읽기 (16비트, 부호 있음) */
-static HAL_StatusTypeDef mpu_read_gz(int16_t *gz)
+static HAL_StatusTypeDef imu_read_gz(int16_t *gz)
 {
   uint8_t b[2];
-  HAL_StatusTypeDef st = HAL_I2C_Mem_Read(&hi2c1, MPU_ADDR, MPU_GYRO_ZOUT_H, I2C_MEMADD_SIZE_8BIT, b, 2, 10);
-  if (st == HAL_OK) *gz = (int16_t)((b[0] << 8) | b[1]);
+#if IMU_CHIP == IMU_CHIP_LSM6DS3
+  HAL_StatusTypeDef st = HAL_I2C_Mem_Read(&hi2c1, imu_addr, LSM_OUTZ_L_G, I2C_MEMADD_SIZE_8BIT, b, 2, 10);
+  if (st == HAL_OK) *gz = (int16_t)(IMU_Z_SIGN * (int16_t)((b[1] << 8) | b[0]));   /* ST 칩은 하위 바이트가 먼저 */
+#else
+  HAL_StatusTypeDef st = HAL_I2C_Mem_Read(&hi2c1, imu_addr, MPU_GYRO_ZOUT_H, I2C_MEMADD_SIZE_8BIT, b, 2, 10);
+  if (st == HAL_OK) *gz = (int16_t)(IMU_Z_SIGN * (int16_t)((b[0] << 8) | b[1]));   /* MPU는 상위 바이트가 먼저 */
+#endif
   return st;
 }
 
-/* MPU6050 깨우기 + 필터·측정 범위 설정 (복구 후에도 다시 부름) */
-static void mpu_config(void)
+/* 자이로 켜기 + 측정 속도·범위 설정 (복구 후에도 다시 부름) */
+static void imu_chip_config(void)
 {
-  mpu_write(MPU_PWR_MGMT_1, 0x01);   /* 잠 깨우기 + 자이로 X축 클럭을 기준으로 사용(더 안정적) */
+#if IMU_CHIP == IMU_CHIP_LSM6DS3
+  imu_write(LSM_CTRL3_C, 0x01);      /* 소프트웨어 리셋: 이전 설정을 지우고 기본값으로 */
+  HAL_Delay(20);
+  imu_write(LSM_CTRL3_C, 0x44);      /* BDU=1: 상위·하위 바이트를 읽는 도중에 값이 바뀌지 않게 묶음
+                                        IF_INC=1: 2바이트를 한 번에 연속으로 읽을 수 있게 */
+  imu_write(LSM_CTRL2_G, 0x54);      /* 0101 01 00 → 208Hz로 측정(5ms 읽기 주기와 맞춤), ±500°/s 범위
+                                        (전원만 켜면 자이로가 꺼진 상태라, 이 값을 써야 측정 시작) */
+  HAL_Delay(100);                    /* 자이로가 켜지고 값이 안정될 때까지 */
+#else
+  imu_write(MPU_PWR_MGMT_1, 0x01);   /* 잠 깨우기 + 자이로 X축 클럭을 기준으로 사용(더 안정적) */
   HAL_Delay(100);
-  mpu_write(MPU_CONFIG, 0x03);       /* 저역통과필터 약 44Hz: 모터 진동 같은 빠른 떨림을 걸러냄 */
-  mpu_write(MPU_GYRO_CONFIG, 0x08);  /* ±500°/s 범위: 제자리 회전도 넘치지 않을 만큼 넉넉함 */
+  imu_write(MPU_CONFIG, 0x03);       /* 저역통과필터 약 44Hz: 모터 진동 같은 빠른 떨림을 걸러냄 */
+  imu_write(MPU_GYRO_CONFIG, 0x08);  /* ±500°/s 범위: 제자리 회전도 넘치지 않을 만큼 넉넉함 */
   HAL_Delay(50);
+#endif
 }
 
 /* I2C 버스 복구
@@ -119,20 +163,27 @@ static void i2c_bus_recover(void)
   imu_recover_count++;
 }
 
-/* MPU6050 깨우고 설정한 뒤, 1초 동안 가만히 있을 때 값을 평균 내서 영점 잡기
+/* 칩을 찾아 설정한 뒤, 1초 동안 가만히 있을 때 값을 평균 내서 영점 잡기
  * → 이 1초 동안 차를 건드리면 영점이 틀어져서 가만히 있어도 각도가 흘러감 */
 void imu_init(void)
 {
   uint8_t who = 0;
   imu_ok = 0;
 
-  if (HAL_I2C_Mem_Read(&hi2c1, MPU_ADDR, MPU_WHO_AM_I, I2C_MEMADD_SIZE_8BIT, &who, 1, 10) != HAL_OK) {
-    printf("IMU: no answer at 0x68 (check SCL=D15, SDA=D14, 3.3V, GND)\r\n");
-    return;
+  /* 가능한 주소 두 개에 차례로 물어봐서 대답한 주소를 씀 */
+  imu_addr = IMU_ADDR_A;
+  if (HAL_I2C_Mem_Read(&hi2c1, imu_addr, IMU_WHO_AM_I, I2C_MEMADD_SIZE_8BIT, &who, 1, 10) != HAL_OK) {
+    imu_addr = IMU_ADDR_B;
+    if (HAL_I2C_Mem_Read(&hi2c1, imu_addr, IMU_WHO_AM_I, I2C_MEMADD_SIZE_8BIT, &who, 1, 10) != HAL_OK) {
+      printf("IMU: no " IMU_NAME " at 0x%02X/0x%02X (check SCL=D15, SDA=D14, 3.3V, GND, IMU_CHIP in imu.c)\r\n",
+             IMU_ADDR_A >> 1, IMU_ADDR_B >> 1);
+      return;
+    }
   }
-  printf("IMU: WHO_AM_I = 0x%02X %s\r\n", who, (who == 0x68) ? "(MPU6050 OK)" : "(not 0x68: clone chip? continuing)");
+  printf("IMU: " IMU_NAME " at 0x%02X, WHO_AM_I = 0x%02X %s\r\n", imu_addr >> 1, who,
+         (who == IMU_WHO_EXPECT) ? "(OK)" : "(unexpected value: clone chip? continuing)");
 
-  mpu_config();
+  imu_chip_config();
 
   /* 1초 동안 평균을 내되, 그동안 값이 크게 흔들렸으면(=차가 움직였으면) 다시 잡음 */
   for (int tryno = 1; tryno <= GYRO_CAL_RETRY; tryno++) {
@@ -140,7 +191,7 @@ void imu_init(void)
     int32_t sum = 0;
     int16_t gz, gmin = 32767, gmax = -32768;
     for (int i = 0; i < GYRO_CAL_SAMPLES; i++) {
-      if (mpu_read_gz(&gz) != HAL_OK) { printf("IMU: read error\r\n"); return; }
+      if (imu_read_gz(&gz) != HAL_OK) { printf("IMU: read error\r\n"); return; }
       sum += gz;
       if (gz < gmin) gmin = gz;
       if (gz > gmax) gmax = gz;
@@ -168,13 +219,13 @@ void imu_update(uint8_t wheels_still)
   if (now - imu_t_prev < IMU_PERIOD_MS) return;
 
   int16_t gz;
-  if (mpu_read_gz(&gz) != HAL_OK) {
+  if (imu_read_gz(&gz) != HAL_OK) {
     /* 읽기 실패: 각도를 더하지 않고, 실패가 계속되면 버스 복구 시도 */
     imu_err_count++;
     if (now - imu_last_ok > IMU_STALE_MS && now - imu_recover_tick > IMU_RECOVER_MS) {
       imu_recover_tick = now;
       i2c_bus_recover();
-      mpu_config();
+      imu_chip_config();
     }
     return;
   }

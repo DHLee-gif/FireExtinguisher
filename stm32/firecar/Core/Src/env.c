@@ -19,7 +19,9 @@
 static uint8_t  has_temp = 0;
 static int      temp_c = 0, humidity = 0;
 static uint32_t temp_tick = 0;
+#if ENV_USE_DHT11
 static uint32_t dht_err = 0;             /* 읽기 실패 횟수 (배선·잡음 확인용) */
+#endif
 static uint32_t dht_next = 0;
 
 static uint8_t  has_co = 0;

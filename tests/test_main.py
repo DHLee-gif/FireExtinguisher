@@ -39,6 +39,8 @@ class SuperviseTest(unittest.TestCase):
         self.assertNotIn("fire", build_commands(fire=False))
         self.assertIn("stm32", build_commands())
         self.assertNotIn("stm32", build_commands(stm32=False))
+        self.assertIn("line", build_commands())
+        self.assertNotIn("line", build_commands(line=False))
 
     def test_process_runs_only_on_its_cores(self):
         core = min(os.sched_getaffinity(0))
