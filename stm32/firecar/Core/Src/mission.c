@@ -3,16 +3,22 @@
  * 역할 나누기: Pi = 눈(카메라 불 위치, LiDAR 거리), STM32 = 판단 + 몸(이 파일이 판단)
  * 이 파일은 "지금 무슨 단계인지(상태)"만 기억하고, 실제 회전·이동은 nav.c(T, D, G)에 맡김
  *
- *   SCAN     제자리에서 45°씩 8방향을 돌며 방향마다 잠깐 멈춰 카메라로 불 찾기
- *   EXPLORE  1m 정도 앞으로 (앞이 막히면 AVOID) → 다시 SCAN
- *   AVOID    LiDAR 8구역 중 가장 넓게 뚫린 쪽으로 회전 (같은 길만 돌지 않게 ±20° 무작위)
+ *   LOOK     멈춘 채로 잠깐 정면 카메라로 불 찾기 (회전한 뒤마다 = 새 방향을 한 번 봄)
+ *   EXPLORE  앞으로 최대 1.5m (앞이 막히거나 다 가면 TURN). 가는 도중 정면에 불이 보이면 바로 AIM
+ *   TURN     제자리 둘러보기 없이 LiDAR만 보고 갈 방향을 골라 한 번만 회전 (앞이 제일 좋으면 그대로 직진)
+ *            점수 = 뚫린 거리 - (최근에 지나간 곳 쪽이면 감점) - (바로 뒤면 감점)
+ *            → 왔던 길로 되돌아가지 않고 새 공간으로 나감 (복도에서 왔다갔다 방지)
  *   AIM      화면에서 불이 가운데 오도록 회전 (화면 왼쪽에 있으면 왼쪽으로)
  *   APPROACH 조금씩 다가가기 (한 번 갈 때마다 다시 AIM) → 물이 닿는 거리에서 멈춤
  *   CONFIRM  가까이서 카메라가 FIRE라고 확실히 말하는지 확인 (SUSPECT만 나오면 오탐으로 보고 떠남)
  *   SPRAY    펌프로 물 뿌리기
  *   CHECK    뿌린 뒤 아직 불이 보이면 다시 조준해서 또 뿌리기, 안 보이면 진압 완료 → 집으로
- *   GOTO     집이나 불 난 자리로 이동 (nav.c의 귀소 기능 사용)
- *   REFILL   집(급수대)에서 물이 채워질 때까지 기다리기 → 불 난 자리로 돌아가 다시 SCAN
+ *   GOTO     집이나 불 난 자리로 이동 (G 명령도 이걸 씀)
+ *            빵 부스러기: 돌아다니며 방향을 바꾼 지점을 기록 → 집에 갈 때는 거꾸로, 불로 갈 때는 순서대로 따라감
+ *            (지나온 길이라 뚫려 있음. 집이 벽 너머에 있어도 왔던 복도로 돌아 나감)
+ *            그래도 막히면 목표 쪽에 가까운 뚫린 방향으로 비켜 가고, 목표 쪽이 뚫릴 때까지 조금 더 간 뒤 다시 계산
+ *   REFILL   집(급수대)에서 물이 채워질 때까지 기다리기 → 불 난 자리로 돌아감
+ *   FACE     불 난 자리에 도착하면 물 뿌릴 때 바라보던 방향으로 돌아서기 → AIM
  *   PAUSE    Pi 연결이 끊기면 멈춰서 기다리기 (다시 연결되면 이어서)
  *
  * 안전: 전진 중 앞이 GUARD_MM보다 가까우면 무조건 정지 (자율주행이 아니어도) */
@@ -37,20 +43,25 @@
 #define SPRAY_DIST_MM      300    /* 불(받침대)까지 이 거리에서 멈춰 뿌림 → 실제 물 사거리를 재서 맞추기 */
 
 /* ---- 돌아다니기 ---- */
-#define SCAN_EVERY_CM      100    /* 이만큼 갈 때마다 멈춰서 둘러보기 */
+#define EXPLORE_LEG_CM     150    /* 한 방향으로 최대 이만큼 가면 새 방향 고르기 (넓은 곳에서도 골고루) */
 #define UNKNOWN_STEP_CM    30     /* 앞 거리를 모를 때는 조금씩만 */
-#define AVOID_JITTER_DEG   20     /* 회피 방향에 ±이만큼 무작위 → 같은 곳만 왔다갔다 하지 않게 */
-#define AVOID_MAX          8      /* 한 번도 못 가고 연속으로 이만큼 피하면 "갇힘" → 멈춤 */
+#define OPEN_MM            600    /* 이보다 멀리 뚫린 구역만 "갈 수 있는 방향" 후보 */
+#define TURN_JITTER_DEG    20     /* 고른 방향에 ±이만큼 무작위 → 같은 곳만 왔다갔다 하지 않게 */
+#define STUCK_MAX          8      /* 한 번도 못 가고 연속으로 이만큼 방향만 바꾸면 "갇힘" → 멈춤 */
+#define VISIT_MAX          8      /* 최근에 방향을 바꾼 위치 몇 개를 기억할지 */
+#define VISIT_NEAR_CM      250    /* 이 거리 안의 지나간 곳만 따짐 */
+#define VISIT_CONE_DEG     50     /* 갈 방향과 지나간 곳 방향 차이가 이 안이면 "그쪽으로 되돌아감" */
+#define VISIT_PENALTY      900    /* 지나간 곳 쪽 방향 감점 [mm 단위 점수] */
+#define BACK_PENALTY       600    /* 바로 뒤(왔던 길) 감점 */
+#define SCORE_RANDOM       200    /* 비슷한 점수끼리는 무작위로 (같은 행동만 반복하지 않게) */
 
-/* ---- 둘러보기·조준 ---- */
-#define SCAN_STEPS         8
-#define SCAN_STEP_DEG      45     /* 카메라 화각(약 54°)보다 조금 작게 → 빈틈 없이 */
+/* ---- 불 찾기·조준 ---- */
 #define SETTLE_MS          300    /* 멈춘 뒤 이 시간 지나서 찍힌 사진만 믿음 (흔들림·회전 중 사진 제외) */
-#define SCAN_DWELL_MS      1500   /* 방향마다 불을 기다리는 시간 (불 판단이 LiDAR보다 느려서) */
+#define LOOK_MS            1000   /* 회전한 뒤 정면을 보는 시간 (불 판단이 LiDAR보다 느려서) */
 #define CAM_HFOV_DEG       54.0f  /* Pi 카메라(OV5647) 가로 화각 → 화면 끝 = ±27° */
 #define AIM_TOL_DEG        4      /* 불이 이 각도 안에 있으면 "정면" */
 #define AIM_MAX_TURNS      6      /* 조준 회전을 이만큼 해도 안 맞으면 그냥 다가감 */
-#define FIRE_LOST_MS       4000   /* 이 시간 동안 불이 안 보이면 놓친 것 → 다시 둘러보기 */
+#define FIRE_LOST_MS       4000   /* 이 시간 동안 불이 안 보이면 놓친 것 → 다시 돌아다니기 */
 
 /* ---- 접근·확인·발사 ---- */
 #define APPROACH_STEP_CM   30     /* 한 번에 다가가는 최대 거리 (그다음 다시 조준) */
@@ -65,20 +76,26 @@
 /* ---- 이동·보충·연결 ---- */
 #define GOTO_OK_CM         20     /* 목표 지점에 이만큼 가까우면 도착 */
 #define GOTO_RETRY         2      /* 도착 못 하면 다시 시도하는 횟수 */
-#define BLOCKED_CLEAR_MS   1000   /* 길이 막혔다가 이 시간 동안 뚫려 있으면 다시 출발 */
-#define BLOCKED_GIVEUP_MS  15000  /* 이 시간 넘게 막혀 있으면 포기 */
-#define REFILL_STABLE_MS   2000   /* 물이 이 시간 동안 계속 감지되면 "다 채움" */
+#define DETOUR_CM          50     /* 막혔을 때 비켜 가는 거리 */
+#define DETOUR_MAX         10     /* 이만큼 비켜 가도 못 가면 포기 */
+#define DETOUR_FOLLOW_MAX  3      /* 비켜 간 뒤 목표 쪽이 아직 막혀 있으면 같은 방향으로 이만큼 더 감 */
+#define BC_MAX             48     /* 빵 부스러기(지나온 경유지) 최대 개수 */
+#define BC_NEAR_CM         40     /* 이전 경유지에 이만큼 가까이 다시 오면 그 사이(빙빙 돈 부분)를 잘라냄 */
+#define WAYPOINT_TOL_CM    15     /* 중간 경유지는 이만큼 가까우면 통과 */
+#define GOAL_BIAS_PER_DEG  12     /* 비켜 갈 방향 고를 때 목표 방향에서 1° 벗어날 때마다 감점 */
+#define REFILL_STABLE_MS   2000   /* 물이 있다고 나온 뒤 이 시간 기다렸다 출발 (C 보내고 손 뗄 시간) */
 #define LINK_RESUME_MS     1000   /* Pi가 다시 연결되고 이 시간 안정되면 이어서 */
 #define PAUSE_GIVEUP_MS    60000  /* 1분 넘게 Pi가 끊겨 있으면 미션 종료 */
+#define RAD2DEG_F          57.2957795f
 #define HOME_WHEN_DONE     1      /* 1: 불을 끄면 집으로 돌아가서 끝, 0: 계속 돌아다니며 다른 불 찾기 */
 
 enum {
-  MS_OFF, MS_SCAN, MS_EXPLORE, MS_AVOID, MS_AIM, MS_APPROACH, MS_CONFIRM,
-  MS_SPRAY, MS_CHECK, MS_GOTO, MS_REFILL, MS_PAUSE, MS_DONE
+  MS_OFF, MS_LOOK, MS_EXPLORE, MS_TURN, MS_AIM, MS_APPROACH, MS_CONFIRM,
+  MS_SPRAY, MS_CHECK, MS_GOTO, MS_FACE, MS_REFILL, MS_PAUSE, MS_DONE
 };
 static const char *ms_name[] = {
-  "OFF", "SCAN", "EXPLORE", "AVOID", "AIM", "APPROACH", "CONFIRM",
-  "SPRAY", "CHECK", "GOTO", "REFILL", "PAUSE", "DONE"
+  "OFF", "LOOK", "EXPLORE", "TURN", "AIM", "APPROACH", "CONFIRM",
+  "SPRAY", "CHECK", "GOTO", "FACE", "REFILL", "PAUSE", "DONE"
 };
 
 /* ---- 상태 ---- */
@@ -88,12 +105,13 @@ static uint32_t st_t0 = 0;            /* 이 단계에 들어온 시각 */
 static uint8_t  moving = 0;           /* 1: nav에 회전·이동을 시켜 놓고 끝나길 기다리는 중 */
 static uint32_t nav_done_tick = 0;    /* 마지막 회전·이동이 끝난 시각 */
 
-static uint8_t  scan_step = 0, scan_turning = 0;
-static uint32_t dwell_t0 = 0;         /* 지금 방향에서 보기 시작한 시각 */
-static float    scan_x = 0, scan_y = 0;   /* 마지막으로 둘러본 위치 */
-static uint8_t  avoid_count = 0;
+static float    leg_x = 0, leg_y = 0;     /* 지금 방향으로 가기 시작한 위치 */
 static float    step_x = 0, step_y = 0;   /* 이번 전진을 시작한 위치 */
-static uint8_t  avoid_turned = 0;
+static uint8_t  stuck_count = 0;          /* 못 가고 방향만 바꾼 횟수 */
+static uint8_t  turn_started = 0;
+static uint8_t  turn_allow_front = 0;     /* 1: 막혀서가 아니라 다 가서 고르는 것 → 직진도 후보 */
+static float    visit_x[VISIT_MAX], visit_y[VISIT_MAX];   /* 최근에 방향을 바꾼 위치 */
+static uint8_t  visit_n = 0, visit_i = 0;
 
 static uint32_t last_fire_seen = 0;   /* 마지막으로 FIRE/SUSPECT를 본 시각 */
 static uint8_t  aim_turns = 0, approach_steps = 0, sprays = 0;
@@ -101,11 +119,18 @@ static uint16_t fires_out = 0;        /* 끈 불의 수 */
 
 static uint8_t  fire_saved = 0;       /* 1: 물 보충하러 가기 전 불 위치를 기억해 둠 */
 static float    fire_x = 0, fire_y = 0;
+static float    fire_yaw = 0;         /* 물 뿌릴 때 바라보던 방향 (돌아와서 그쪽으로 돌아섬) */
 
-static float    goto_x = 0, goto_y = 0;
+static float    goto_x = 0, goto_y = 0;   /* 지금 향하는 경유지 */
 static uint8_t  goto_home = 1, goto_next = MS_OFF, goto_tries = 0;
-static uint8_t  goto_blocked = 0;
-static uint32_t blocked_t0 = 0, clear_t0 = 0;
+static float    bc_x[BC_MAX], bc_y[BC_MAX];           /* 빵 부스러기: 집 → 지금까지 지나온 경유지 */
+static uint8_t  bc_n = 0;
+static float    route_x[BC_MAX + 1], route_y[BC_MAX + 1];   /* 이번 GOTO 경로 (마지막 = 목표) */
+static uint8_t  route_n = 0, route_i = 0;
+static uint8_t  detour_legs = 0;
+static uint8_t  goto_phase = 0;       /* 0 목표로 가는 중, 1 막힘(잠깐 대기), 2 비켜 갈 방향으로 회전, 3 비켜 가는 중 */
+static uint8_t  detours = 0;
+static uint32_t detour_t0 = 0;
 
 static uint32_t water_t0 = 0;         /* 물이 감지되기 시작한 시각 */
 static uint8_t  pause_resume = MS_OFF;
@@ -200,9 +225,52 @@ static uint8_t front_blocked(int limit_mm)
   return f != PI_DIST_UNKNOWN && f < limit_mm;
 }
 
+/* 빵 부스러기 하나 남기기 (방향을 바꾼 곳, 불을 발견한 곳)
+ * - 집 근처로 돌아왔으면 경로를 처음부터
+ * - 예전 경유지 근처로 다시 왔으면 그 뒤(빙빙 돈 부분)를 잘라냄 → 돌아갈 때 짧은 길 */
+static void bc_add(void)
+{
+  float x, y;
+  nav_get_pos(&x, &y);
+  if (x * x + y * y < (float)(BC_NEAR_CM * BC_NEAR_CM)) { bc_n = 0; return; }
+  for (int k = 0; k < bc_n; k++) {
+    float dx = x - bc_x[k], dy = y - bc_y[k];
+    if (dx * dx + dy * dy < (float)(BC_NEAR_CM * BC_NEAR_CM)) {
+      bc_x[k] = x; bc_y[k] = y;
+      bc_n = (uint8_t)(k + 1);
+      return;
+    }
+  }
+  if (bc_n < BC_MAX) bc_n++;
+  bc_x[bc_n - 1] = x; bc_y[bc_n - 1] = y;   /* 꽉 차면 마지막 칸을 덮어씀 */
+}
+
+static void route_add(float x, float y)
+{
+  route_x[route_n] = x; route_y[route_n] = y; route_n++;
+}
+
+/* GOTO 시작: 경로 만들기
+ * 집으로 = 빵 부스러기를 거꾸로 + 집, 그 밖(불 난 자리) = 빵 부스러기를 순서대로 + 목표
+ * 경로 중 지금 위치에서 가장 가까운 점부터 출발 (이미 지나온 부분은 건너뜀) */
 static void start_goto(float x, float y, uint8_t home, uint8_t next)
 {
-  goto_x = x; goto_y = y; goto_home = home; goto_next = next; goto_tries = 0;
+  route_n = 0;
+  if (home) { for (int k = bc_n - 1; k >= 0; k--) route_add(bc_x[k], bc_y[k]); route_add(0.0f, 0.0f); }
+  else      { for (int k = 0; k < bc_n; k++)      route_add(bc_x[k], bc_y[k]); route_add(x, y); }
+
+  float px, py, best = 1e9f;
+  nav_get_pos(&px, &py);
+  route_i = 0;
+  for (int k = 0; k < route_n; k++) {
+    float dx = route_x[k] - px, dy = route_y[k] - py, d = dx * dx + dy * dy;
+    if (d < best) { best = d; route_i = (uint8_t)k; }
+  }
+  if (route_i < route_n - 1 && best < (float)(WAYPOINT_TOL_CM * WAYPOINT_TOL_CM)) route_i++;   /* 이미 거기 있음 */
+
+  goto_x = route_x[route_i]; goto_y = route_y[route_i];
+  goto_home = home; goto_next = next; goto_tries = 0; detours = 0;
+  mlog("route: %d waypoints (start at %d)", route_n, route_i + 1);
   enter(MS_GOTO);
 }
 
@@ -211,6 +279,7 @@ static void go_refill(void)
 {
   stop_all();
   nav_get_pos(&fire_x, &fire_y);
+  fire_yaw = imu_get_yaw();
   fire_saved = 1;
   mlog("water EMPTY: remember fire at x=%d y=%d cm, going home to refill", (int)fire_x, (int)fire_y);
   start_goto(0, 0, 1, MS_REFILL);
@@ -218,47 +287,27 @@ static void go_refill(void)
 
 /* ---------------- 단계별 동작 ---------------- */
 
-/* SCAN: 45°씩 돌며 방향마다 SCAN_DWELL_MS 동안 불 찾기 */
-static void do_scan(void)
+/* LOOK: 멈춘 채로 LOOK_MS 동안 정면 카메라로 불 찾기 (회전한 뒤마다 새 방향을 한 번 봄) */
+static void do_look(void)
 {
-  uint32_t now = HAL_GetTick();
   pi_fire_view_t v;
-
-  if (entry) {
-    entry = 0;
-    scan_step = 0;
-    scan_turning = 0;
-    dwell_t0 = now;
-    mlog("look around: %d x %d deg", SCAN_STEPS, SCAN_STEP_DEG);
-  }
-
-  if (scan_turning) {
-    if (nav_done()) { scan_turning = 0; dwell_t0 = HAL_GetTick(); }
-    return;
-  }
+  if (entry) { entry = 0; stop_all(); }
 
   /* 멈추고 SETTLE_MS 지난 뒤 찍힌 사진에서 불(FIRE/SUSPECT)이 보이면 조준하러 */
-  if (fire_since(&v, dwell_t0 + SETTLE_MS) && is_fire_like(&v)) {
-    mlog("%s at x=%d size=%u (scan %d/%d)", v.status == PI_FIRE_FIRE ? "FIRE" : "SUSPECT",
-         v.x, v.size, scan_step + 1, SCAN_STEPS);
+  if (fire_since(&v, st_t0 + SETTLE_MS) && is_fire_like(&v)) {
+    mlog("%s at x=%d size=%u", v.status == PI_FIRE_FIRE ? "FIRE" : "SUSPECT", v.x, v.size);
+    bc_add();
     aim_turns = 0; approach_steps = 0; sprays = 0;
     enter(MS_AIM);
     return;
   }
-
-  if (now - dwell_t0 >= SETTLE_MS + SCAN_DWELL_MS) {
-    scan_step++;
-    if (scan_step >= SCAN_STEPS) {           /* 한 바퀴 다 봤는데 없음 → 다른 곳으로 */
-      nav_get_pos(&scan_x, &scan_y);
-      enter(MS_EXPLORE);
-      return;
-    }
-    act_turn(SCAN_STEP_DEG);
-    scan_turning = 1;
+  if (HAL_GetTick() - st_t0 >= SETTLE_MS + LOOK_MS) {
+    nav_get_pos(&leg_x, &leg_y);             /* 이 방향으로 새로 출발 */
+    enter(MS_EXPLORE);
   }
 }
 
-/* EXPLORE: 마지막 둘러본 곳에서 SCAN_EVERY_CM만큼 갈 때까지 조금씩 전진 */
+/* EXPLORE: 지금 방향으로 최대 EXPLORE_LEG_CM, 앞 거리에 맞춰 조금씩 전진 */
 static void do_explore(void)
 {
   pi_fire_view_t v;
@@ -267,10 +316,9 @@ static void do_explore(void)
     entry = 0;
     float x, y;
     nav_get_pos(&x, &y);
-    float dx = x - scan_x, dy = y - scan_y;
-    int traveled = (int)sqrtf(dx * dx + dy * dy);
-    int remain = SCAN_EVERY_CM - traveled;
-    if (remain < 10) { enter(MS_SCAN); return; }
+    float dx = x - leg_x, dy = y - leg_y;
+    int remain = EXPLORE_LEG_CM - (int)sqrtf(dx * dx + dy * dy);
+    if (remain < 10) { turn_allow_front = 1; enter(MS_TURN); return; }  /* 충분히 감 → 방향 다시 고르기 (앞이 좋으면 그대로) */
 
     int f = pi_front_mm();
     int step;
@@ -280,23 +328,24 @@ static void do_explore(void)
       step = (f - AVOID_MM) / 10;                 /* 막히기 직전까지만 */
       if (step > remain) step = remain;
     }
-    if (step < 10) { enter(MS_AVOID); return; }   /* 앞에 공간이 없음 */
+    if (step < 10) { enter(MS_TURN); return; }    /* 앞에 공간이 없음 */
     nav_get_pos(&step_x, &step_y);
     act_drive(step);
     return;
   }
 
-  /* 가는 도중: 앞이 막히면 피하기 */
+  /* 가는 도중: 앞이 막히면 방향 바꾸기 */
   if (moving && front_blocked(AVOID_MM)) {
     stop_all();
     mlog("obstacle ahead (front %d mm)", pi_front_mm());
-    enter(MS_AVOID);
+    enter(MS_TURN);
     return;
   }
   /* 가는 도중 정면 카메라에 확실한 불(FIRE)이 보이면 바로 멈추고 조준 */
   if (moving && fire_since(&v, st_t0) && v.status == PI_FIRE_FIRE && v.x != 0x7FFF) {
     stop_all();
     mlog("FIRE seen while driving (x=%d)", v.x);
+    bc_add();
     aim_turns = 0; approach_steps = 0; sprays = 0;
     enter(MS_AIM);
     return;
@@ -308,49 +357,122 @@ static void do_explore(void)
     float dx = x - step_x, dy = y - step_y;
     if (dx * dx + dy * dy < 5.0f * 5.0f) {   /* 거의 못 감: LiDAR에 안 보이는 낮은 물체에 걸렸을 수 있음 */
       mlog("could not move forward");
-      enter(MS_AVOID);
+      enter(MS_TURN);
       return;
     }
-    avoid_count = 0;                         /* 앞으로 갔으니 "갇힘" 카운트 초기화 */
-    entry = 1;                               /* 남은 거리 다시 계산해서 계속 (다 갔으면 SCAN) */
+    stuck_count = 0;                         /* 앞으로 갔으니 "갇힘" 카운트 초기화 */
+    entry = 1;                               /* 남은 거리 다시 계산해서 계속 */
   }
 }
 
-/* AVOID: 멈추고 잠깐 기다린 뒤(LiDAR 새 값), 가장 넓은 구역 쪽으로 회전 */
-static void do_avoid(void)
+/* 지금 위치를 "지나간 곳"으로 기억 (원형으로 최근 VISIT_MAX개) */
+static void remember_here(void)
 {
-  uint32_t now = HAL_GetTick();
+  nav_get_pos(&visit_x[visit_i], &visit_y[visit_i]);
+  visit_i = (uint8_t)((visit_i + 1) % VISIT_MAX);
+  if (visit_n < VISIT_MAX) visit_n++;
+}
 
+/* 구역 i의 "뚫린 거리". 앞(0)은 차 폭 통로 거리(주행 요약)를 씀:
+ * 구역 값은 45° 부채꼴 안에서 가장 가까운 점이라 복도 양옆 책상다리 때문에 짧게 나오지만,
+ * 실제로 갈 수 있는지는 차 폭만큼의 통로가 뚫렸는지가 중요 */
+static int zone_free_mm(int i)
+{
+  if (i == 0) {
+    int f = pi_front_mm();
+    return (f == PI_DIST_OPEN) ? 4000 : f;
+  }
+  return pi_zone_mm(i);
+}
+
+/* 갈 방향 고르기 → 돌 각도 (왼쪽 +), *zone_out = 고른 구역 (0이면 그대로 직진)
+ * 점수 = 뚫린 거리(최대 3m) - 지나간 곳 쪽 감점 - 바로 뒤 감점 + 약간의 무작위
+ * OPEN_MM보다 뚫린 구역이 하나도 없으면 그나마 가장 먼 곳 */
+static int choose_dir(uint8_t allow_front, int *zone_out)
+{
+  float x, y;
+  nav_get_pos(&x, &y);
+  float yaw = imu_get_yaw();
+  int best = -1, best_score = -1000000, far = -1, far_d = -1;
+
+  for (int i = allow_front ? 0 : 1; i < 8; i++) {
+    int d = zone_free_mm(i);
+    if (d == PI_DIST_UNKNOWN) continue;
+    if (d > far_d) { far_d = d; far = i; }
+    if (d < OPEN_MM) continue;
+
+    int rel = norm180(-45 * i);                       /* 차 기준 각도 (왼쪽 +) */
+    int score = (d > 3000) ? 3000 : d;
+    if (i == 4) score -= BACK_PENALTY;
+
+    /* 그 방향으로 가면 최근에 지나간 곳으로 되돌아가는가? */
+    float world = yaw + (float)rel;                   /* 집 기준 각도 */
+    for (int k = 0; k < visit_n; k++) {
+      float vx = visit_x[k] - x, vy = visit_y[k] - y;
+      float vd = sqrtf(vx * vx + vy * vy);
+      if (vd < 30.0f || vd > VISIT_NEAR_CM) continue; /* 지금 자리이거나 너무 먼 곳은 무시 */
+      int diff = norm180((int)(world - atan2f(vy, vx) * RAD2DEG_F));
+      if (diff < VISIT_CONE_DEG && diff > -VISIT_CONE_DEG) score -= VISIT_PENALTY;
+    }
+    score += rand() % (SCORE_RANDOM + 1);
+    if (score > best_score) { best_score = score; best = i; }
+  }
+
+  if (best < 0) best = far;                           /* 뚫린 곳이 없으면 그나마 먼 곳 */
+  *zone_out = best;
+  if (best < 0) return (rand() & 1) ? 135 : -135;     /* LiDAR 정보도 없으면 크게 돌아보기 */
+  if (best == 0) return 0;
+  int angle = norm180(-45 * best) + (rand() % (2 * TURN_JITTER_DEG + 1)) - TURN_JITTER_DEG;
+  return angle;
+}
+
+/* TURN: 멈추고 잠깐 기다린 뒤(LiDAR 새 값) 갈 방향으로 한 번만 회전 → LOOK
+ * 앞이 가장 좋으면 돌지 않고 바로 다시 전진 */
+static void do_turn(void)
+{
   if (entry) {
     entry = 0;
     stop_all();
-    avoid_turned = 0;
-    if (++avoid_count > AVOID_MAX) { mission_stop("stuck (no free direction)"); return; }
+    turn_started = 0;
+    if (++stuck_count > STUCK_MAX) { mission_stop("stuck (no free direction)"); return; }
     return;
   }
-
-  if (!avoid_turned) {
-    if (now - st_t0 < SETTLE_MS) return;     /* 멈춘 뒤의 LiDAR 값으로 판단 */
-
-    /* 구역 1~7(앞 제외) 중 가장 먼 곳. 뒤쪽은 살짝 손해를 줘서 되도록 앞쪽 방향을 고름 */
-    int best = -1, best_score = -100000;
-    for (int i = 1; i < 8; i++) {
-      int d = pi_zone_mm(i);
-      if (d == PI_DIST_UNKNOWN) continue;
-      int score = d - ((i == 4) ? 400 : (i == 3 || i == 5) ? 200 : 0);
-      if (score > best_score) { best_score = score; best = i; }
+  if (!turn_started) {
+    if (HAL_GetTick() - st_t0 < SETTLE_MS) return;   /* 멈춘 뒤의 LiDAR 값으로 판단 */
+    int zone;
+    int angle = choose_dir(turn_allow_front, &zone);
+    remember_here();
+    bc_add();
+    turn_allow_front = 0;
+    if (zone == 0) {
+      mlog("keep going straight (front %d mm)", pi_front_mm());
+      stuck_count = 0;
+      nav_get_pos(&leg_x, &leg_y);
+      enter(MS_EXPLORE);
+      return;
     }
-    int angle;
-    if (best < 0) angle = (rand() & 1) ? 135 : -135;      /* 구역 정보가 없으면 크게 돌아보기 */
-    else          angle = norm180(-45 * best);            /* 구역 i = 앞에서 시계 방향 45°·i → 왼쪽 + 기준으로 */
-    angle += (rand() % (2 * AVOID_JITTER_DEG + 1)) - AVOID_JITTER_DEG;
-    mlog("avoid: zone %d (%d mm) -> turn %d deg", best, best >= 0 ? pi_zone_mm(best) : -1, angle);
+    mlog("turn: zone %d (%d mm) -> %d deg", zone, zone >= 0 ? zone_free_mm(zone) : -1, angle);
     act_turn(angle);
-    avoid_turned = 1;
+    turn_started = 1;
     return;
   }
+  if (nav_done()) enter(MS_LOOK);            /* 새 방향을 카메라로 한 번 보고 출발 */
+}
 
-  if (nav_done()) enter(MS_EXPLORE);         /* 앞이 아직 막혀 있으면 EXPLORE가 다시 AVOID로 보냄 */
+/* FACE: 물 보충 후 불 난 자리에 도착 → 물 뿌릴 때 바라보던 방향으로 돌아서서 다시 조준 */
+static void do_face(void)
+{
+  if (entry) {
+    entry = 0;
+    int angle = norm180((int)(fire_yaw - imu_get_yaw()));
+    if (angle > 3 || angle < -3) { act_turn(angle); return; }
+    enter(MS_AIM);
+    return;
+  }
+  if (nav_done()) {
+    aim_turns = 0; approach_steps = 0; sprays = 0;
+    enter(MS_AIM);
+  }
 }
 
 /* AIM: 불이 화면 가운데 오도록 회전. 화면 x(-1000~1000) → 각도 = x/1000 × (화각/2) */
@@ -381,7 +503,7 @@ static void do_aim(void)
 
   if (now - last_fire_seen > FIRE_LOST_MS) {
     mlog("fire lost");
-    enter(MS_SCAN);
+    enter(MS_TURN);
   }
 }
 
@@ -438,7 +560,7 @@ static void do_confirm(void)
   }
   if (HAL_GetTick() - st_t0 > CONFIRM_MS) {
     mlog("not a fire up close (false alarm) - moving on");
-    enter(MS_AVOID);
+    enter(MS_TURN);
   }
 }
 
@@ -483,51 +605,132 @@ static void do_check(void)
 #if HOME_WHEN_DONE
     start_goto(0, 0, 1, MS_DONE);
 #else
-    enter(MS_AVOID);
+    enter(MS_TURN);
 #endif
   }
 }
 
-/* GOTO: nav.c의 귀소 기능으로 이동. 앞이 막히면 멈춰서 기다렸다가 다시 경로 계산 */
+/* GOTO에서 막혔을 때 비켜 갈 방향: 뚫린 구역 중 목표 방향에 가장 가까운 쪽 (왼쪽 + 각도) */
+static int detour_angle(void)
+{
+  float x, y;
+  nav_get_pos(&x, &y);
+  int goal_rel = norm180((int)(atan2f(goto_y - y, goto_x - x) * RAD2DEG_F - imu_get_yaw()));
+  int best = -1, best_score = -1000000;
+  for (int i = 1; i < 8; i++) {
+    int d = pi_zone_mm(i);
+    if (d == PI_DIST_UNKNOWN || d < OPEN_MM) continue;
+    int rel = norm180(-45 * i);
+    int diff = norm180(rel - goal_rel);
+    if (diff < 0) diff = -diff;
+    int score = ((d > 3000) ? 3000 : d) - GOAL_BIAS_PER_DEG * diff;
+    if (score > best_score) { best_score = score; best = i; }
+  }
+  int angle = (best < 0) ? ((rand() & 1) ? 90 : -90) : norm180(-45 * best);
+  mlog("detour %d/%d: zone %d -> turn %d deg (goal at %d deg)", detours, DETOUR_MAX, best, angle, goal_rel);
+  return angle;
+}
+
+/* 비켜 가기 한 번 더 (너무 많으면 포기) */
+static void detour_again(void)
+{
+  stop_all();
+  if (++detours > DETOUR_MAX) { mission_stop("path blocked (too many detours)"); return; }
+  goto_phase = 1;
+  detour_legs = 0;
+  detour_t0 = HAL_GetTick();
+}
+
+/* 지금 위치에서 경유지 쪽 구역이 뚫려 있나 (또는 장애물보다 경유지가 가까움) */
+static uint8_t goal_side_open(void)
+{
+  float x, y;
+  nav_get_pos(&x, &y);
+  float gd = sqrtf((goto_x - x) * (goto_x - x) + (goto_y - y) * (goto_y - y));
+  int goal_rel = norm180((int)(atan2f(goto_y - y, goto_x - x) * RAD2DEG_F - imu_get_yaw()));
+  int i = ((int)lroundf(-(float)goal_rel / 45.0f) % 8 + 8) % 8;   /* 그 방향의 구역 번호 */
+  int d = zone_free_mm(i);
+  return d == PI_DIST_UNKNOWN || d >= OPEN_MM + 200 || (float)d > gd * 10.0f;
+}
+
+/* GOTO: nav.c의 귀소 기능으로 이동. 앞이 막히면 목표 쪽에 가까운 뚫린 방향으로
+ * DETOUR_CM만큼 비켜 간 뒤, 그 자리에서 목표 방향을 다시 계산해서 출발 */
 static void do_goto(void)
 {
-  uint32_t now = HAL_GetTick();
-
   if (entry) {
     entry = 0;
-    goto_blocked = 0;
+    goto_phase = 0;
     UART_HandleTypeDef *prev = console_get();
     console_set(console_reply_uart());
-    if (goto_home) nav_go_home();
-    else           nav_go_to(goto_x, goto_y);
+    uint8_t last = (route_i >= route_n - 1);
+    if (last && goto_home) nav_go_home();                                  /* 집: 정확히 + 출발 방향으로 */
+    else nav_go_to_tol(goto_x, goto_y, last ? 5.0f : (float)WAYPOINT_TOL_CM);   /* 경유지: 느슨하게 */
     console_set(prev);
     moving = 1;
     return;
   }
 
-  if (goto_blocked) {
-    if (now - blocked_t0 > BLOCKED_GIVEUP_MS) { mission_stop("path blocked"); return; }
-    if (front_blocked(AVOID_MM + 100)) clear_t0 = now;
-    else if (now - clear_t0 > BLOCKED_CLEAR_MS) entry = 1;   /* 뚫렸음 → 지금 위치에서 다시 출발 */
-    return;
-  }
-
-  /* 앞이 막혔는데 그 장애물이 목표보다 가까울 때만 "길 막힘" (집 뒤에 있는 벽·급수대는 무시) */
-  int f = pi_front_mm();
-  if (moving && speed_moving_forward() && f != PI_DIST_UNKNOWN && f < AVOID_MM &&
-      nav_goal_dist() * 10.0f > (float)(f - 50)) {
-    stop_all();
-    goto_blocked = 1;
-    blocked_t0 = clear_t0 = now;
-    mlog("path blocked (front %d mm) - waiting", pi_front_mm());
-    return;
-  }
-
-  if (nav_done()) {
-    float d = nav_goal_dist();
-    if (d > GOTO_OK_CM && goto_tries < GOTO_RETRY) { goto_tries++; entry = 1; return; }
-    mlog("arrived (%d cm off)", (int)d);
-    enter(goto_next);
+  switch (goto_phase) {
+    case 0: {   /* 목표로 가는 중 */
+      /* 앞이 막혔는데 그 장애물이 목표보다 가까울 때만 "길 막힘" (집 뒤에 있는 벽·급수대는 무시) */
+      int f = pi_front_mm();
+      if (moving && speed_moving_forward() && f != PI_DIST_UNKNOWN && f < AVOID_MM &&
+          nav_goal_dist() * 10.0f > (float)(f - 50)) {
+        mlog("path blocked (front %d mm)", f);
+        detour_again();
+        return;
+      }
+      if (nav_done()) {
+        float d = nav_goal_dist();
+        f = pi_front_mm();
+        if (d > GOTO_OK_CM && f != PI_DIST_UNKNOWN && f < AVOID_MM && d * 10.0f > (float)(f - 50)) {
+          mlog("stopped by obstacle (front %d mm)", f);   /* 갑자기 나타난 장애물에 비상 정지된 경우 */
+          detour_again();
+          return;
+        }
+        if (d > GOTO_OK_CM && goto_tries < GOTO_RETRY) { goto_tries++; entry = 1; return; }
+        if (route_i < route_n - 1) {                       /* 다음 경유지로 */
+          route_i++;
+          goto_x = route_x[route_i]; goto_y = route_y[route_i];
+          goto_tries = 0;
+          mlog("waypoint -> %d/%d (x=%d y=%d)", route_i + 1, route_n, (int)goto_x, (int)goto_y);
+          entry = 1;
+          return;
+        }
+        mlog("arrived (%d cm off)", (int)d);
+        enter(goto_next);
+      }
+      break;
+    }
+    case 1:     /* 멈춘 뒤 LiDAR 새 값 기다렸다가 비켜 갈 방향으로 회전 */
+      if (HAL_GetTick() - detour_t0 < SETTLE_MS) return;
+      act_turn(detour_angle());
+      goto_phase = 2;
+      break;
+    case 2:     /* 회전 끝 → 앞 공간만큼 (최대 DETOUR_CM) 비켜 가기 */
+      if (nav_done()) {
+        int f = pi_front_mm();
+        int step = DETOUR_CM;
+        if (f != PI_DIST_UNKNOWN && f != PI_DIST_OPEN && (f - AVOID_MM) / 10 < step) step = (f - AVOID_MM) / 10;
+        if (step < 10) { detour_again(); return; }
+        act_drive(step);
+        goto_phase = 3;
+      }
+      break;
+    case 3:     /* 비켜 가는 중 */
+      if (moving && front_blocked(AVOID_MM)) { detour_again(); return; }
+      if (nav_done()) {
+        /* 목표 쪽이 아직 막혀 있으면 같은 방향으로 조금 더 (벽을 따라 끝까지 가서 돌아 나가기) */
+        int f = pi_front_mm();
+        uint8_t room = (f == PI_DIST_OPEN) || (f != PI_DIST_UNKNOWN && f >= AVOID_MM + DETOUR_CM * 10);
+        if (!goal_side_open() && room && detour_legs < DETOUR_FOLLOW_MAX) {
+          detour_legs++;
+          act_drive(DETOUR_CM);
+          return;
+        }
+        entry = 1;                           /* 지금 자리에서 목표 방향 다시 계산해서 출발 */
+      }
+      break;
   }
 }
 
@@ -538,7 +741,7 @@ static void do_refill(void)
   if (entry) {
     entry = 0;
     water_t0 = 0;
-    mlog("at base: please refill water");
+    mlog("at base: please refill water, then send C");
   }
   if (!pump_has_water()) { water_t0 = 0; return; }
   if (water_t0 == 0) water_t0 = now;
@@ -546,9 +749,9 @@ static void do_refill(void)
 
   if (fire_saved) {
     mlog("refilled -> back to fire at x=%d y=%d cm", (int)fire_x, (int)fire_y);
-    start_goto(fire_x, fire_y, 0, MS_SCAN);  /* 도착하면 둘러봐서 불을 다시 찾음 */
+    start_goto(fire_x, fire_y, 0, MS_FACE);  /* 도착하면 그때 바라보던 방향으로 돌아서서 다시 조준 */
   } else {
-    enter(MS_SCAN);
+    enter(MS_LOOK);
   }
 }
 
@@ -566,7 +769,8 @@ static void do_pause(void)
   uint8_t s = pause_resume;
   if (s == MS_SPRAY || s == MS_CHECK)        s = MS_CHECK;    /* 다시 뿌리지 말고 확인부터 */
   else if (s == MS_CONFIRM || s == MS_APPROACH) s = MS_AIM;
-  else if (s == MS_EXPLORE)                  s = MS_AVOID;
+  else if (s == MS_EXPLORE)                  s = MS_TURN;
+  else if (s == MS_FACE)                     s = MS_AIM;
   mlog("Pi link back -> resume");
   enter(s);
 }
@@ -581,12 +785,14 @@ void mission_start(void)
   stop_all();
   srand(HAL_GetTick() ^ (uint32_t)encoder_left_total());
   nav_set_home();                           /* 지금 자리 = 집(급수대) */
-  scan_x = scan_y = 0;
-  fires_out = 0; sprays = 0; avoid_count = 0; fire_saved = 0;
+  leg_x = leg_y = 0;
+  visit_n = visit_i = 0;
+  bc_n = 0;
+  fires_out = 0; sprays = 0; stuck_count = 0; fire_saved = 0;
   co_base = env_co_raw();
   st = MS_OFF;
   mlog("MISSION START (home = here, water %s, co raw %u)", pump_has_water() ? "OK" : "EMPTY", co_base);
-  enter(MS_SCAN);
+  enter(MS_LOOK);                           /* 먼저 정면을 한 번 보고 출발 */
 }
 
 void mission_stop(const char *reason)
@@ -599,6 +805,24 @@ void mission_stop(const char *reason)
 }
 
 uint8_t mission_active(void) { return st != MS_OFF; }
+
+/* 집을 새로 정하면(O, I) 예전 경로는 좌표가 안 맞으므로 지움 */
+void mission_clear_path(void) { bc_n = 0; visit_n = visit_i = 0; }
+
+/* G 명령: Pi(LiDAR)가 있으면 장애물을 비켜 가며 집으로, 없으면(블루투스 단독) 예전처럼 직선 귀소 */
+void mission_go_home(void)
+{
+  if (!imu_is_ok() || !pi_link_ok()) {
+    nav_go_home();
+    return;
+  }
+  stop_all();
+  fire_saved = 0;
+  fires_out = 0;
+  st = MS_OFF;
+  mlog("G with obstacle avoidance");
+  start_goto(0, 0, 1, MS_DONE);
+}
 
 void mission_update(void)
 {
@@ -617,18 +841,19 @@ void mission_update(void)
   }
 
   switch (st) {
-    case MS_SCAN:     do_scan();     break;
+    case MS_LOOK:     do_look();     break;
     case MS_EXPLORE:  do_explore();  break;
-    case MS_AVOID:    do_avoid();    break;
+    case MS_TURN:     do_turn();     break;
     case MS_AIM:      do_aim();      break;
     case MS_APPROACH: do_approach(); break;
     case MS_CONFIRM:  do_confirm();  break;
     case MS_SPRAY:    do_spray();    break;
     case MS_CHECK:    do_check();    break;
     case MS_GOTO:     do_goto();     break;
+    case MS_FACE:     do_face();     break;
     case MS_REFILL:   do_refill();   break;
     case MS_PAUSE:    do_pause();    break;
-    case MS_DONE:     mission_stop(fires_out ? "complete: fire out, back home" : "done"); break;
+    case MS_DONE:     mission_stop(fires_out ? "complete: fire out, back home" : "back home"); break;
     default:          mission_stop("bad state"); break;
   }
 }
@@ -654,8 +879,7 @@ void mission_print_status(void)
   float x, y;
   nav_get_pos(&x, &y);
   printf("mission %s", ms_name[st]);
-  if (st == MS_SCAN) printf(" %d/%d", scan_step + 1, SCAN_STEPS);
-  printf(" | fires out=%d sprays=%d", fires_out, sprays);
+  printf(" | fires out=%d sprays=%d | path %d pts", fires_out, sprays, bc_n);
   if (fire_saved) printf(" | fire at x=%d y=%d", (int)fire_x, (int)fire_y);
   printf(" | front=");
   int f = pi_front_mm();

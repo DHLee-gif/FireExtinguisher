@@ -68,6 +68,7 @@ void cmd_print_help(void)
   printf("  D n : drive n cm straight (+ forward, - backward, e.g. D 50, D -30)\r\n");
   printf("  P   : show latest Raspberry Pi packets (line / lidar / fire)\r\n");
   printf("  W n : water pump n seconds (1~%d), W 0 = stop. Refused if no water\r\n", PUMP_MAX_MS / 1000);
+  printf("  C   : tank refilled (water time back to full)\r\n");
   printf("  M   : autonomous firefighting ON/OFF (M 1 / M 0). Start point = home (water base)\r\n");
   printf("  ATMODE : HC-05 AT setting mode (PC terminal only)\r\n> ");
 }
@@ -115,7 +116,10 @@ static void process_command(char *line)
   char cmd = (char)toupper((unsigned char)line[0]);
 
   /* 자율주행 중에 사람이 움직이는 명령(F, S, T, G ...)을 보내면 자율주행 끄기 → 사람 명령이 우선 */
-  if (cmd != '?' && cmd != 'P' && cmd != 'W' && cmd != 'M' && cmd != 'H') mission_stop("manual command");
+  if (cmd != '?' && cmd != 'P' && cmd != 'W' && cmd != 'M' && cmd != 'H' && cmd != 'C') mission_stop("manual command");
+
+  /* C: 물 보충 완료 (Charge). 자율주행 중 집에서 기다릴 때 이걸 보내면 다시 불로 출동 */
+  if (cmd == 'C') { pump_refill(); printf("OK C (water full)\r\n"); return; }
 
   /* M: 자율 화재 진압 켜기/끄기 (숫자 없으면 켜져 있으면 끄고, 꺼져 있으면 켬) */
   if (cmd == 'M') {
@@ -155,7 +159,7 @@ static void process_command(char *line)
     int sec = atoi(p);
     if (sec == 0) { pump_stop(); printf("OK W 0\r\n"); return; }
     if (sec > PUMP_MAX_MS / 1000) { printf("ERR W max %d s\r\n", PUMP_MAX_MS / 1000); return; }
-    if (pump_spray((uint32_t)sec * 1000U) != 0) { printf("ERR W: no water (EMPTY) - pump not started\r\n"); return; }
+    if (pump_spray((uint32_t)sec * 1000U) != 0) { printf("ERR W: no water (EMPTY) - refill and send C\r\n"); return; }
     printf("OK W %d\r\n", sec);
     return;
   }
@@ -192,11 +196,11 @@ static void process_command(char *line)
     case '?': print_status();                                  break;
     case 'P': pi_link_print_packets();                         break;
     case 'H': cmd_print_help();                                    return;
-    case 'G': printf("OK G (going home)\r\n"); nav_go_home(); break;
+    case 'G': printf("OK G (going home)\r\n"); mission_go_home(); break;
     case 'O':
-    case 'Z': nav_set_home(); printf("OK O (home set here)\r\n"); break;
+    case 'Z': nav_set_home(); mission_clear_path(); printf("OK O (home set here)\r\n"); break;
     case 'I': imu_reset_counters();
-              i2c_scan(); imu_init(); nav_set_home();
+              i2c_scan(); imu_init(); nav_set_home(); mission_clear_path();
               printf("home set here\r\n");                  break;
     default:  printf("ERR unknown '%c' (H: help)\r\n", line[0]); break;
   }

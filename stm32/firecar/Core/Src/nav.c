@@ -63,6 +63,7 @@ static uint8_t drive_result = 0;
 static uint8_t homing = 0;
 static float   goal_x = 0.0f, goal_y = 0.0f;   /* 가려는 지점 [cm] */
 static uint8_t goal_is_home = 1;               /* 1이면 도착 후 출발 방향(0°)으로 돌아섬 */
+static float   goal_tol = HOME_TOL_CM;         /* 이만큼 가까우면 도착 (중간 경유지는 느슨하게) */
 static uint8_t home_tries = 0;
 static const char *home_result = "DONE";   /* 마지막 정렬 회전 뒤에 보낼 결과 문구 */
 
@@ -269,8 +270,8 @@ static void home_face_start(const char *result)
 static void home_leg(void)
 {
   float dist = nav_goal_dist();
-  if (dist < HOME_TOL_CM || home_tries >= HOME_MAX_TRIES) {
-    const char *r = (dist < HOME_TOL_CM) ? "DONE" : "DONE (best effort)";
+  if (dist < goal_tol || home_tries >= HOME_MAX_TRIES) {
+    const char *r = (dist < goal_tol) ? "DONE" : "DONE (best effort)";
     if (goal_is_home) home_face_start(r);   /* 집이면 출발 방향으로 돌아서기 */
     else              home_finish(r);       /* 다른 지점이면 그대로 끝 (도착 뒤 둘러보기는 mission이 함) */
     return;
@@ -324,8 +325,12 @@ static void homing_update(void)
 void nav_turn(int angle) { turn_start(angle); }
 void nav_drive(int cm)   { drive_start_cmd(cm); }
 void nav_set_home(void)  { odom_reset(); }
-void nav_go_home(void)   { goal_x = 0.0f; goal_y = 0.0f; goal_is_home = 1; home_tries = 0; home_leg(); }
-void nav_go_to(float x, float y) { goal_x = x; goal_y = y; goal_is_home = 0; home_tries = 0; home_leg(); }
+void nav_go_home(void)   { goal_x = 0.0f; goal_y = 0.0f; goal_is_home = 1; goal_tol = HOME_TOL_CM; home_tries = 0; home_leg(); }
+void nav_go_to(float x, float y) { nav_go_to_tol(x, y, HOME_TOL_CM); }
+void nav_go_to_tol(float x, float y, float tol_cm)
+{
+  goal_x = x; goal_y = y; goal_is_home = 0; goal_tol = tol_cm; home_tries = 0; home_leg();
+}
 void nav_get_pos(float *x, float *y) { *x = pos_x; *y = pos_y; }
 float nav_goal_dist(void)
 {

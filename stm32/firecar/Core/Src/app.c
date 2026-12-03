@@ -21,6 +21,8 @@
 /* 시작할 때 한 번: 출력 시작 → 정지 상태 → 영점 → 인터럽트 시작 */
 void app_init(void)
 {
+  pump_init();      /* 가장 먼저: 펌프 끈 상태로 (릴레이가 LOW에서 켜지는 타입이면 켜자마자 돌 수 있어서) */
+
   /* 1) PWM 출력 시작: CubeMX는 설정만 해두고, 실제 출력은 여기서 켜야 함 */
   motor_start_pwm();
 
@@ -30,7 +32,6 @@ void app_init(void)
   /* 3) 정지 상태로 시작한 뒤 TB6612 깨우기 (STBY = HIGH) */
   motor_stop();
   motor_enable();
-  pump_init();      /* 펌프 끈 상태로 시작, 수위 첫 값 읽기 */
   env_init();       /* 온습도·CO 센서 준비 (TIM7 1us 시계) */
 
   printf("\r\n=== firecar command mode ===\r\n");
