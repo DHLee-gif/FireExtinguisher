@@ -90,7 +90,7 @@
 #define DETOUR_FOLLOW_MAX  3      /* 비켜 간 뒤 목표 쪽이 아직 막혀 있으면 같은 방향으로 이만큼 더 감 */
 #define BC_MAX             48     /* 빵 부스러기(지나온 경유지) 최대 개수 */
 #define BC_NEAR_CM         40     /* 이전 경유지에 이만큼 가까이 다시 오면 그 사이(빙빙 돈 부분)를 잘라냄 */
-#define WAYPOINT_TOL_CM    15     /* 중간 경유지는 이만큼 가까우면 통과 */
+#define WAYPOINT_TOL_CM    30     /* 중간 경유지는 이만큼 가까우면 통과 (15→30: 정확히 찍으려다 제자리에서 도는 것 방지) */
 #define GOAL_BIAS_PER_DEG  12     /* 비켜 갈 방향 고를 때 목표 방향에서 1° 벗어날 때마다 감점 */
 #define REFILL_STABLE_MS   2000   /* 물이 있다고 나온 뒤 이 시간 기다렸다 출발 (C 보내고 손 뗄 시간) */
 #define LINK_RESUME_MS     1000   /* Pi가 다시 연결되고 이 시간 안정되면 이어서 */
@@ -744,7 +744,8 @@ static void do_goto(void)
           detour_again();
           return;
         }
-        if (d > GOTO_OK_CM && goto_tries < GOTO_RETRY) { goto_tries++; entry = 1; return; }
+        /* 다시 시도는 마지막 목적지(집·불)에서만. 중간 경유지는 근처만 지나가면 됨 */
+        if (route_i >= route_n - 1 && d > GOTO_OK_CM && goto_tries < GOTO_RETRY) { goto_tries++; entry = 1; return; }
         if (route_i < route_n - 1) {                       /* 다음 경유지로 */
           route_i++;
           goto_x = route_x[route_i]; goto_y = route_y[route_i];
@@ -783,6 +784,14 @@ static void do_goto(void)
           detour_legs++;
           act_drive(DETOUR_CM);
           return;
+        }
+        /* 막혀서 비켜 갔으면 그 경유지는 건너뜀: 장애물 뒤 경유지를 찍으려고 주변을 맴도는 것 방지.
+         * 마지막 목적지(집·불)는 건너뛰지 않음 */
+        if (route_i < route_n - 1) {
+          route_i++;
+          goto_x = route_x[route_i]; goto_y = route_y[route_i];
+          goto_tries = 0;
+          mlog("skip blocked waypoint -> %d/%d (x=%d y=%d)", route_i + 1, route_n, (int)goto_x, (int)goto_y);
         }
         entry = 1;                           /* 지금 자리에서 목표 방향 다시 계산해서 출발 */
       }
