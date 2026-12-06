@@ -1,12 +1,13 @@
-"""Start camera, lidar, fire, stream, and stm32 as separate processes; restart any that dies.
+"""Start camera, lidar, fire, stream, stm32, and web as separate processes; restart any that dies.
 Line following is off by default (the car explores with the LiDAR instead); --line turns it back on.
 If a driving process (camera, line, lidar) exits 5 times within 60 s, stop all of them and
 exit with code 1 so systemd restarts everything. An optional process (stream) never stops
-the others: it is only restarted more slowly. Fire and stream are optional.
+the others: it is only restarted more slowly. Fire, stream, and web are optional.
 
 stm32 forwards the packets to the STM32 board and waits by itself while the board is unplugged.
+web (webbridge/run.py) serves the camera video and connects the car to the web dashboard (web/).
 
-usage: main.py [--lidar-replay FILE.hex] [--no-stream] [--no-fire] [--no-stm32] [--line]
+usage: main.py [--lidar-replay FILE.hex] [--no-stream] [--no-fire] [--no-stm32] [--no-web] [--line]
 """
 
 import argparse
@@ -23,7 +24,7 @@ ROOT = Path(__file__).resolve().parent
 RESTART_S = 2.0
 MAX_DEATHS = 5      # This many exits of one process ...
 DEATH_WINDOW_S = 60.0  # ... within this time stop everything.
-OPTIONAL = {"fire", "stream"}  # Their failures must not stop driving data.
+OPTIONAL = {"fire", "stream", "web"}  # Their failures must not stop driving data.
 OPTIONAL_BACKOFF_S = 30.0  # Restart delay for an optional process that keeps dying.
 CORES_PATH = ROOT / "main.toml"
 
@@ -42,9 +43,10 @@ def load_cores(path=CORES_PATH, names=None) -> dict:
     return result
 
 
-def build_commands(lidar_replay=None, stream=True, fire=True, stm32=True, line=True):
+def build_commands(lidar_replay=None, stream=True, fire=True, stm32=True, line=True, web=True):
     commands = {"camera": ["camera/capture.py"], "line": ["line/run.py"], "lidar": ["lidar/run.py"],
-                "fire": ["fire/run.py"], "stream": ["stream/run.py"], "stm32": ["stm32/run.py"]}
+                "fire": ["fire/run.py"], "stream": ["stream/run.py"], "stm32": ["stm32/run.py"],
+                "web": ["webbridge/run.py"]}
     if lidar_replay:
         commands["lidar"] += ["--replay", str(Path(lidar_replay).resolve())]
     if not stream:
@@ -53,6 +55,8 @@ def build_commands(lidar_replay=None, stream=True, fire=True, stm32=True, line=T
         del commands["fire"]
     if not stm32:
         del commands["stm32"]  # e.g. to run stm32/run.py --show 1 by hand in another terminal
+    if not web:
+        del commands["web"]
     if not line:
         del commands["line"]  # Exploring mode: frees core 1 and camera time for fire detection.
     return {name: [sys.executable, str(ROOT / c[0]), *c[1:]] for name, c in commands.items()}
@@ -117,6 +121,7 @@ def main() -> int:
     parser.add_argument("--no-stream", action="store_true", help="do not start Wi-Fi streaming")
     parser.add_argument("--no-fire", action="store_true", help="do not start fire detection")
     parser.add_argument("--no-stm32", action="store_true", help="do not send packets to the STM32")
+    parser.add_argument("--no-web", action="store_true", help="do not connect to the web dashboard")
     parser.add_argument("--line", action="store_true", help="also start line following (off by default)")
     args = parser.parse_args()
     stopping = False
@@ -128,7 +133,7 @@ def main() -> int:
     signal.signal(signal.SIGTERM, request_stop)
     signal.signal(signal.SIGINT, request_stop)
     commands = build_commands(args.lidar_replay, stream=not args.no_stream, fire=not args.no_fire,
-                              stm32=not args.no_stm32, line=args.line)
+                              stm32=not args.no_stm32, line=args.line, web=not args.no_web)
     cores = load_cores(names=build_commands().keys())
     return supervise(commands, lambda: stopping, cores=cores)
 

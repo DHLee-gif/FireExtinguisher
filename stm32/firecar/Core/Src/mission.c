@@ -9,9 +9,12 @@
  *            점수 = 뚫린 거리 - (최근에 지나간 곳 쪽이면 감점) - (바로 뒤면 감점)
  *            → 왔던 길로 되돌아가지 않고 새 공간으로 나감 (복도에서 왔다갔다 방지)
  *   AIM      화면에서 불이 가운데 오도록 회전 (화면 왼쪽에 있으면 왼쪽으로)
- *   APPROACH 조금씩 다가가기 (한 번 갈 때마다 다시 AIM) → 물이 닿는 거리에서 멈춤
+ *   APPROACH 조금씩 다가가기 (한 번 갈 때마다 다시 AIM) → 도착하면 멈춤
+ *            도착 판단 1순위 = 카메라: 화면 속 불이 FIRE_CLOSE_SIZE만큼 커지면 (태블릿이 낮아 LiDAR가 못 봐도 됨)
+ *            2순위 = LiDAR: 앞이 SPRAY_DIST_MM 안 (받침대·상자가 LiDAR 높이에 있을 때)
  *   CONFIRM  가까이서 카메라가 FIRE라고 확실히 말하는지 확인 (SUSPECT만 나오면 오탐으로 보고 떠남)
- *   SPRAY    펌프로 물 뿌리기
+ *   SPRAY    노즐이 불을 향하도록 몸을 돌림(NOZZLE_TURN_DEG) → 펌프로 물 뿌리기 → 다시 카메라가 불을 보게 되돌림
+ *            (노즐이 차 뒤쪽에 있어서 거북선처럼 몸을 돌려 쏨)
  *   CHECK    뿌린 뒤 아직 불이 보이면 다시 조준해서 또 뿌리기, 안 보이면 진압 완료 → 집으로
  *   GOTO     집이나 불 난 자리로 이동 (G 명령도 이걸 씀)
  *            빵 부스러기: 돌아다니며 방향을 바꾼 지점을 기록 → 집에 갈 때는 거꾸로, 불로 갈 때는 순서대로 따라감
@@ -59,16 +62,22 @@
 #define SETTLE_MS          300    /* 멈춘 뒤 이 시간 지나서 찍힌 사진만 믿음 (흔들림·회전 중 사진 제외) */
 #define LOOK_MS            1000   /* 회전한 뒤 정면을 보는 시간 (불 판단이 LiDAR보다 느려서) */
 #define CAM_HFOV_DEG       54.0f  /* Pi 카메라(OV5647) 가로 화각 → 화면 끝 = ±27° */
-#define AIM_TOL_DEG        4      /* 불이 이 각도 안에 있으면 "정면" */
-#define AIM_MAX_TURNS      6      /* 조준 회전을 이만큼 해도 안 맞으면 그냥 다가감 */
+#define AIM_TOL_DEG        8      /* 불이 이 각도 안에 있으면 "정면" (너무 작으면 좌우로 왔다갔다함) */
+#define AIM_MAX_TURNS      4      /* 조준 회전을 이만큼 해도 안 맞으면 그냥 다음 단계로 */
+#define AIM_SETTLE_MS      600    /* 조준 회전 뒤에는 더 오래 기다린 사진만 믿음 (2fps라 회전 중 사진이 섞이기 쉬움) */
+#define CAM_X_SIGN         1      /* 화면 오른쪽 불 = x +. 조준이 반대로 돌면 -1 (카메라 좌우 반전) */
+#define DEMO_NO_APPROACH   1      /* 1: 불을 정면으로 조준하면 다가가지 않고 바로 발사 (물을 차 위 통으로 쏘는 데모)
+                                     0: 물 닿는 거리까지 다가가서 확인 후 발사 */
 #define FIRE_LOST_MS       4000   /* 이 시간 동안 불이 안 보이면 놓친 것 → 다시 돌아다니기 */
 
 /* ---- 접근·확인·발사 ---- */
-#define APPROACH_STEP_CM   30     /* 한 번에 다가가는 최대 거리 (그다음 다시 조준) */
+#define APPROACH_STEP_CM   20     /* 한 번에 다가가는 최대 거리 (그다음 다시 조준). 작을수록 정확히 멈춤 */
 #define APPROACH_MAX_STEPS 15     /* 이만큼 다가가도 거리 조건이 안 되면 그 자리에서 확인 */
-#define FIRE_CLOSE_SIZE    700    /* 화면 속 불 크기(0~1000)가 이 이상이면 가깝다고 봄 (LiDAR가 불을 못 볼 때 대비) */
+#define FIRE_CLOSE_SIZE    700    /* 화면 속 불 크기(0~1000)가 이 이상이면 "도착" (도착 판단 1순위)
+                                     맞추는 법: 태블릿을 멈추고 싶은 거리에 두고 P 명령의 fire size 값을 보고, 그보다 조금 작게 */
 #define CONFIRM_MS         3000   /* 가까이서 이 시간 안에 FIRE가 안 나오면 오탐 */
 #define SPRAY_MS           3000   /* 한 번 뿌리는 시간 */
+#define NOZZLE_TURN_DEG    110    /* 카메라 정면 → 노즐 방향까지 돌 각도 (뒤쪽 노즐 180, 왼쪽 옆 90, 오른쪽 옆 -90, 앞 0) */
 #define SPRAY_MAX          3      /* 같은 불에 최대 몇 번 뿌릴지 */
 #define CHECK_MS           2500   /* 뿌린 뒤 불이 꺼졌는지 지켜보는 시간 */
 #define CO_RISE            50     /* CO 값(raw)이 시작 때보다 이만큼 오르면 "CO도 확인됨" (기록용) */
@@ -120,6 +129,8 @@ static uint16_t fires_out = 0;        /* 끈 불의 수 */
 static uint8_t  fire_saved = 0;       /* 1: 물 보충하러 가기 전 불 위치를 기억해 둠 */
 static float    fire_x = 0, fire_y = 0;
 static float    fire_yaw = 0;         /* 물 뿌릴 때 바라보던 방향 (돌아와서 그쪽으로 돌아섬) */
+static float    face_yaw = 0;         /* 카메라가 불을 정면으로 보던 방향 (노즐 쪽으로 돌기 전) */
+static uint8_t  spray_phase = 0;      /* 0 노즐 쪽으로 회전, 1 뿌리는 중, 2 카메라 쪽으로 되돌아오는 중 */
 
 static float    goto_x = 0, goto_y = 0;   /* 지금 향하는 경유지 */
 static uint8_t  goto_home = 1, goto_next = MS_OFF, goto_tries = 0;
@@ -279,7 +290,7 @@ static void go_refill(void)
 {
   stop_all();
   nav_get_pos(&fire_x, &fire_y);
-  fire_yaw = imu_get_yaw();
+  fire_yaw = face_yaw;                  /* 노즐 쪽으로 돌아 있어도, 돌아올 때는 카메라가 불을 보는 방향으로 */
   fire_saved = 1;
   mlog("water EMPTY: remember fire at x=%d y=%d cm, going home to refill", (int)fire_x, (int)fire_y);
   start_goto(0, 0, 1, MS_REFILL);
@@ -489,14 +500,22 @@ static void do_aim(void)
   }
   if (moving) { nav_done(); return; }        /* 회전 끝나길 기다림 */
 
-  if (fire_since(&v, nav_done_tick + SETTLE_MS) && is_fire_like(&v)) {
+  if (fire_since(&v, nav_done_tick + AIM_SETTLE_MS) && is_fire_like(&v)) {
     last_fire_seen = now;
-    int angle = (int)(-(float)v.x * (CAM_HFOV_DEG / 2.0f) / 1000.0f);   /* x + = 오른쪽 → 오른쪽 회전 = - */
+    int angle = (int)(-(float)(CAM_X_SIGN * v.x) * (CAM_HFOV_DEG / 2.0f) / 1000.0f);   /* x + = 오른쪽 → 오른쪽 회전 = - */
     if ((angle > AIM_TOL_DEG || angle < -AIM_TOL_DEG) && aim_turns < AIM_MAX_TURNS) {
       aim_turns++;
+      mlog("aim %d: fire x=%d -> turn %d deg", aim_turns, v.x, angle);
       act_turn(angle);
     } else {
+#if DEMO_NO_APPROACH
+      /* 확인 단계를 건너뛰므로, 애매한 SUSPECT로는 쏘지 않고 확실한 FIRE가 나올 때까지 기다림 */
+      if (v.status != PI_FIRE_FIRE) return;
+      mlog("aimed at FIRE (x=%d, size %u) -> spray", v.x, v.size);
+      enter(MS_SPRAY);                       /* 데모: 다가가지 않고 바로 발사 */
+#else
       enter(MS_APPROACH);
+#endif
     }
     return;
   }
@@ -507,18 +526,29 @@ static void do_aim(void)
   }
 }
 
-/* APPROACH: 한 번에 최대 APPROACH_STEP_CM, 물 닿는 거리(SPRAY_DIST_MM)까지 */
+/* 카메라 기준 도착: 최근 1초 안의 불(FIRE/SUSPECT)이 화면에서 FIRE_CLOSE_SIZE 이상으로 큼 */
+static uint8_t close_by_camera(uint16_t *size_out)
+{
+  pi_fire_view_t v;
+  if (!pi_fire_read(&v) || !is_fire_like(&v) || v.size == 0xFFFF) { *size_out = 0; return 0; }
+  *size_out = v.size;
+  return v.size >= FIRE_CLOSE_SIZE;
+}
+
+/* APPROACH: 한 번에 최대 APPROACH_STEP_CM씩 다가가며, 카메라(불 크기) 또는 LiDAR(앞 거리)로 도착 판단 */
 static void do_approach(void)
 {
+  uint16_t size;
+
   if (entry) {
     entry = 0;
-    pi_fire_view_t v;
     int f = pi_front_mm();
-    uint8_t close_by_size = pi_fire_read(&v) && v.size != 0xFFFF && v.size >= FIRE_CLOSE_SIZE;
-    uint8_t close_by_lidar = (f != PI_DIST_UNKNOWN && f != PI_DIST_OPEN && f <= SPRAY_DIST_MM);
+    uint8_t by_camera = close_by_camera(&size);
+    uint8_t by_lidar  = (f != PI_DIST_UNKNOWN && f != PI_DIST_OPEN && f <= SPRAY_DIST_MM);
 
-    if (close_by_lidar || close_by_size || approach_steps >= APPROACH_MAX_STEPS) {
-      mlog("in range (front %d mm, size %u)", f, pi_fire_read(&v) ? v.size : 0);
+    if (by_camera || by_lidar || approach_steps >= APPROACH_MAX_STEPS) {
+      mlog("in range by %s (fire size %u, front %d mm)",
+           by_camera ? "camera" : by_lidar ? "lidar" : "step limit", size, f);
       enter(MS_CONFIRM);
       return;
     }
@@ -529,13 +559,22 @@ static void do_approach(void)
     }
     if (step < 2) { enter(MS_CONFIRM); return; }
     approach_steps++;
+    mlog("approach %d: fire size %u (stop at %d), front %d mm -> %d cm",
+         approach_steps, size, FIRE_CLOSE_SIZE, f, step);   /* FIRE_CLOSE_SIZE 맞출 때 참고 */
     act_drive(step);
     return;
   }
 
-  if (moving && front_blocked(SPRAY_DIST_MM + 1)) {   /* 물 닿는 거리 도착 */
+  /* 가는 도중에도 계속 확인: 카메라가 먼저 (LiDAR가 태블릿을 못 봐도 멈춤) */
+  if (moving && close_by_camera(&size)) {
     stop_all();
-    mlog("in range (front %d mm)", pi_front_mm());
+    mlog("in range by camera (fire size %u)", size);
+    enter(MS_CONFIRM);
+    return;
+  }
+  if (moving && front_blocked(SPRAY_DIST_MM + 1)) {
+    stop_all();
+    mlog("in range by lidar (front %d mm)", pi_front_mm());
     enter(MS_CONFIRM);
     return;
   }
@@ -569,14 +608,31 @@ static void do_spray(void)
 {
   if (entry) {
     entry = 0;
-    if (pump_spray(SPRAY_MS) != 0) { go_refill(); return; }   /* 물 없음 */
-    sprays++;
-    mlog("spray %d/%d (%d ms)", sprays, SPRAY_MAX, SPRAY_MS);
+    face_yaw = imu_get_yaw();                /* 지금 카메라가 불을 정면으로 봄 → 기억 */
+    if (!pump_has_water()) { go_refill(); return; }   /* 물 없음: 돌 필요도 없음 */
+    spray_phase = 0;
+    if (NOZZLE_TURN_DEG != 0) { mlog("turn nozzle to fire (%d deg)", NOZZLE_TURN_DEG); act_turn(NOZZLE_TURN_DEG); }
     return;
   }
-  if (!pump_is_on()) {
-    if (!pump_has_water()) go_refill();      /* 뿌리다가 물이 떨어짐 */
-    else enter(MS_CHECK);
+
+  switch (spray_phase) {
+    case 0:   /* 노즐이 불을 향할 때까지 회전 */
+      if (moving && !nav_done()) return;
+      if (pump_spray(SPRAY_MS) != 0) { go_refill(); return; }
+      sprays++;
+      mlog("spray %d/%d (%d ms)", sprays, SPRAY_MAX, SPRAY_MS);
+      spray_phase = 1;
+      break;
+    case 1:   /* 뿌리는 중 → 끝나면 카메라가 다시 불을 보도록 되돌아섬 */
+      if (pump_is_on()) return;
+      if (!pump_has_water()) { go_refill(); return; }   /* 뿌리다가 물이 떨어짐 */
+      if (NOZZLE_TURN_DEG != 0) act_turn(norm180((int)(face_yaw - imu_get_yaw())));
+      spray_phase = 2;
+      break;
+    case 2:
+      if (moving && !nav_done()) return;
+      enter(MS_CHECK);
+      break;
   }
 }
 
@@ -767,7 +823,10 @@ static void do_pause(void)
   if (now - link_ok_t0 < LINK_RESUME_MS) return;
 
   uint8_t s = pause_resume;
-  if (s == MS_SPRAY || s == MS_CHECK)        s = MS_CHECK;    /* 다시 뿌리지 말고 확인부터 */
+  if (s == MS_SPRAY || s == MS_CHECK) {      /* 다시 뿌리지 말고: 카메라가 불을 보던 방향으로 돌아선 뒤 조준부터 */
+    fire_yaw = face_yaw;
+    s = MS_FACE;
+  }
   else if (s == MS_CONFIRM || s == MS_APPROACH) s = MS_AIM;
   else if (s == MS_EXPLORE)                  s = MS_TURN;
   else if (s == MS_FACE)                     s = MS_AIM;
