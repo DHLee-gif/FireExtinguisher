@@ -42,6 +42,7 @@ typedef struct {
   uint16_t tail;                           /* 메인 루프가 읽는 위치 */
   char line[CMD_LINE_MAX];                 /* 조립 중인 명령 한 줄 */
   uint8_t len;
+  uint8_t junk;                            /* 1: 이 줄에 글자가 아닌 바이트가 섞임 → Enter가 와도 실행 안 하고 버림 */
   pkt_rx_t pkt;                            /* 조립 중인 Pi 패킷 (바이너리) */
 } cmd_port_t;
 
@@ -217,12 +218,31 @@ static void port_poll(cmd_port_t *p)
 
     /* Pi 패킷: 0xC3으로 시작하거나 이미 조립 중이면 바이너리로 처리 (에코·명령 해석 안 함) */
     if (p->pkt.len > 0 || b == PKT_SYNC) {
+      if (p->pkt.len == 0) {   /* 새 패킷 시작: Pi는 명령 줄 중간에 패킷을 끼워 보내지 않으므로, 모으던 줄은 깨진 찌꺼기 → 버림 */
+        p->len = 0;
+        p->junk = 0;
+      }
+      uint32_t errors = pi_link_errors();
       pi_link_feed(&p->pkt, b);
+      if (pi_link_errors() != errors) p->junk = 1;   /* 깨진 패킷 → 다음 패킷 전까지 오는 바이트는 명령이 아님 */
       continue;
     }
     char c = (char)b;
 
+    /* 깨진 패킷 방어: 바이트가 하나 빠지면 패킷 경계가 어긋나서 패킷 안의 숫자가 글자로 들어온다.
+     * 그 안에 0x0A가 있으면 "B..." 같은 엉뚱한 명령이 실행되므로(실제로 미션이 꺼졌음),
+     * 사람이 칠 수 없는 바이트(제어 문자, 0x80 이상)가 섞인 줄은 통째로 버린다. */
+    if (b >= 0x80 || (b < 0x20 && c != '\r' && c != '\n' && c != '\b')) {
+      p->junk = 1;
+      continue;
+    }
+
     if (c == '\r' || c == '\n') {            /* Enter: 한 줄 완성 (CR+LF면 두 번째는 빈 줄이라 무시됨) */
+      if (p->junk) {                         /* 깨진 줄: 실행하지 않고 버림 */
+        p->junk = 0;
+        p->len = 0;
+        continue;
+      }
       if (p->len > 0) {
         if (p->interactive) printf("\r\n");
         p->line[p->len] = '\0';
@@ -237,7 +257,7 @@ static void port_poll(cmd_port_t *p)
       }
     } else if (p->len < CMD_LINE_MAX - 1) {
       p->line[p->len++] = c;
-      if (p->interactive) HAL_UART_Transmit(p->huart, (uint8_t *)&c, 1, HAL_MAX_DELAY);  /* 에코 */
+      if (p->interactive && !p->junk) HAL_UART_Transmit(p->huart, (uint8_t *)&c, 1, HAL_MAX_DELAY);  /* 에코 */
     }
   }
   console_set(&huart2);

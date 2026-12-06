@@ -212,6 +212,12 @@ int pi_link_ok(void)
   return pi_last_rx != 0 && (HAL_GetTick() - pi_last_rx) < PI_LINK_TIMEOUT_MS;
 }
 
+/* 깨진 패킷 수: cmd.c가 이 값이 늘었는지 보고, 뒤따르는 바이트를 명령으로 읽지 않음 */
+uint32_t pi_link_errors(void)
+{
+  return pi_err_crc + pi_err_format;
+}
+
 /* "값 없음" 표시를 --로 바꿔서 출력 */
 static void print_i16(const char *name, int16_t v)
 {

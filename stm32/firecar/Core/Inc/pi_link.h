@@ -19,6 +19,7 @@ typedef struct {
 
 void pi_link_feed(pkt_rx_t *p, uint8_t b);   /* 1바이트 넣기 (0xC3이 왔거나 조립 중일 때) */
 int  pi_link_ok(void);                       /* 최근 0.5초 안에 정상 패킷이 있었나 (watchdog) */
+uint32_t pi_link_errors(void);               /* 깨진 패킷 수 (CRC + 형식). 늘면 패킷 경계가 어긋난 것 */
 void pi_link_print_packets(void);            /* P 명령 */
 void pi_link_print_status(void);             /* ? 명령의 pi 줄 */
 
