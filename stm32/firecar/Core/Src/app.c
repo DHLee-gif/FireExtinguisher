@@ -12,6 +12,7 @@
 #include "pump.h"
 #include "env.h"
 #include "mission.h"
+#include "lcd.h"
 #include "speed_ctrl.h"
 #include "tim.h"
 #include "usart.h"
@@ -36,6 +37,8 @@ void app_init(void)
 
   printf("\r\n=== firecar command mode ===\r\n");
   printf("Hands off: calibrating in %d s...\r\n", BOOT_WAIT_MS / 1000);
+  lcd_init();       /* LCD 찾아서 "Booting..." 표시 (없으면 그냥 넘어감) */
+  lcd_message("FireBot AMR", "Hands off: calib");
   HAL_Delay(BOOT_WAIT_MS);   /* 전원 넣고 손 뗄 시간 → 그다음 자이로 영점을 잡으므로 차를 건드리지 않기 */
 
   /* 3-1) I2C 센서 확인 + MPU6050 영점 잡기 (약 1초, 이때 차를 건드리지 않기) */
@@ -72,6 +75,7 @@ void app_loop(void)
     nav_update();            /* T 회전, D 이동, 위치 (x, y), G 귀소 갱신 */
     mission_update();        /* M 자율 화재 진압: 단계별 판단 → nav에 회전·이동을 시킴 */
     mission_guard_update();  /* 전진 중 앞이 20cm보다 가까우면 정지 (수동 명령도) */
+    lcd_update();            /* LCD: 바뀐 글자만 조금씩 (우선순위 가장 낮음) */
     cmd_check_timeout();
   }
 }

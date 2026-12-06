@@ -9,6 +9,8 @@
 void    mission_start(void);                 /* M 1: 지금 자리를 집으로 정하고 시작 */
 void    mission_stop(const char *reason);    /* M 0 / S / 다른 수동 명령: 멈춤 */
 uint8_t mission_active(void);
+const char *mission_state_name(void);       /* 지금 단계 이름 ("OFF", "EXPLORE", "SPRAY" ...) */
+uint8_t mission_going_home(void);           /* GOTO 중일 때 1: 집으로, 0: 불 난 자리로 */
 void    mission_clear_path(void);            /* O·I로 집을 새로 정할 때: 기록한 경로 지우기 */
 void    mission_go_home(void);               /* G: 장애물을 비켜 가며 집으로 (Pi 없으면 직선 귀소) */
 void    mission_update(void);                /* 메인 루프에서 계속: 단계별 진행 */

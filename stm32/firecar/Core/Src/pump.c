@@ -159,6 +159,8 @@ void pump_refill(void)
   if (pumping) pump_start_tick = HAL_GetTick();
 }
 uint32_t pump_total_ms(void)  { return pump_sum_ms; }
+uint32_t pump_water_left_ms(void)     { return water_left_now(); }   /* LCD용: 남은 분사 시간 */
+uint32_t pump_water_capacity_ms(void) { return WATER_CAPACITY_MS; }  /* LCD용: 가득 찼을 때 분사 시간 */
 
 void pump_print_status(void)
 {

@@ -873,6 +873,8 @@ void mission_stop(const char *reason)
 }
 
 uint8_t mission_active(void) { return st != MS_OFF; }
+const char *mission_state_name(void) { return ms_name[st]; }   /* LCD용: "EXPLORE" 같은 지금 단계 이름 */
+uint8_t mission_going_home(void) { return goto_home; }       /* LCD용: GOTO가 집으로 가는 중인지 (0이면 불로) */
 
 /* 집을 새로 정하면(O, I) 예전 경로는 좌표가 안 맞으므로 지움 */
 void mission_clear_path(void) { bc_n = 0; visit_n = visit_i = 0; }
